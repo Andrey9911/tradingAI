@@ -39,7 +39,7 @@ const DEFAULT_CONFIG = {
     feedTitle: process.env.DZEN_RSS_TITLE || 'Trading AI autopost drafts',
     feedUrl: process.env.DZEN_RSS_FEED_URL || 'https://example.com/dzen.xml',
     siteUrl: process.env.DZEN_SITE_URL || 'https://example.com',
-    outputPath: process.env.DZEN_RSS_OUTPUT_PATH || path.join(ROOT_DIR, 'data', 'autoposting-dzen.xml'),
+    outputPath: process.env.DZEN_RSS_OUTPUT_PATH || path.join(process.env.DATA_DIR || path.join(ROOT_DIR, 'data'), 'autoposting-dzen.xml'),
   },
 };
 
@@ -170,7 +170,7 @@ export function getAutopostingEnvTemplate() {
     TELEGRAM_MTPROTO_API_ID: '<my.telegram.org api_id>',
     TELEGRAM_MTPROTO_API_HASH: '<my.telegram.org api_hash>',
     TELEGRAM_MTPROTO_CONNECT_DELAY_MS: '1500',
-    TELEGRAM_MTPROTO_METADATA_FILE: 'data/telegram-mtproto-session.enc.json',
+    TELEGRAM_MTPROTO_METADATA_FILE: '/data/telegram-mtproto-session.enc.json',
     TELEGRAM_AUTOPOST_CHANNEL: '@channel_username_or_numeric_id',
     RESEARCH_TELEGRAM_CHANNELS: '@channel_one,@channel_two',
     RESEARCH_BACKGROUND_ENABLED: 'false',
@@ -184,9 +184,9 @@ export function getAutopostingEnvTemplate() {
     DZEN_RSS_TITLE: 'Trading AI autopost drafts',
     DZEN_RSS_FEED_URL: 'https://example.com/dzen.xml',
     DZEN_SITE_URL: 'https://example.com',
-    DZEN_RSS_OUTPUT_PATH: 'data/autoposting-dzen.xml',
-    TRADING_METRICS_FILE: 'data/trading-metrics.json',
-    TRADING_POST_BASKET_FILE: 'data/trading-post-basket.json',
+    DZEN_RSS_OUTPUT_PATH: '/data/autoposting-dzen.xml',
+    TRADING_METRICS_FILE: '/data/trading-metrics.json',
+    TRADING_POST_BASKET_FILE: '/data/trading-post-basket.json',
   };
 }
 
@@ -310,7 +310,7 @@ ${JSON.stringify(metricsSummary, null, 2)}
         // то поднимаемся на два уровня вверх до корня:
         console.log('__dirname', __dirname);
         
-        const sessionPath = path.resolve(__dirname, '..', '..', 'session.txt');
+        const sessionPath = TelegramClientManager.sessionFilePath();
 
 // Теперь можно смело читать
         const savedSession = await readFile(sessionPath, 'utf-8');

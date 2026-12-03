@@ -1,6 +1,15 @@
 import { Composer, InlineKeyboard } from 'grammy';
 import { getTokenDiscoveryFilters } from '../services/tokenDiscoveryService.mjs';
 import { saveUserSettingsFromSession } from '../db/userSettingsService.mjs';
+import { OPENROUTER_FREE_MODELS } from '../services/aiService.mjs';
+import { RESEARCH_TELEGRAM_CHANNELS, setResearchTelegramChannels } from '../services/telegramScraperService.mjs';
+import {
+  addWatchedChannel,
+  addResolvedWatchedChannel,
+  findWatchedChannelCandidates,
+  listWatchedChannels,
+  removeWatchedChannel,
+} from '../services/watchedChannelService.mjs';
 
 export const settingsComposer = new Composer();
 
@@ -38,6 +47,44 @@ function parseNumber(input) {
   return Number.isFinite(num) ? num : NaN;
 }
 
+function buildModelsKeyboard() {
+  const keyboard = new InlineKeyboard().text('➕ Добавить', 'settings_models_add').row();
+  OPENROUTER_FREE_MODELS.forEach((model, index) => {
+    keyboard.text(model, `settings_model_${index}`).row();
+  });
+  return keyboard.text('◀️ Назад', 'settings_models_back');
+}
+
+async function showModelsMenu(ctx, edit = false) {
+  const options = { reply_markup: buildModelsKeyboard() };
+  if (edit && ctx.callbackQuery?.message) {
+    await ctx.editMessageText('<b>🤖 Модели OpenRouter</b>\n\nВыберите модель или добавьте новую.', { parse_mode: 'HTML', ...options });
+  } else {
+    await ctx.reply('<b>🤖 Модели OpenRouter</b>\n\nВыберите модель или добавьте новую.', { parse_mode: 'HTML', ...options });
+  }
+}
+
+function buildChannelsKeyboard(channels) {
+  const keyboard = new InlineKeyboard().text('➕ Добавить канал', 'settings_channels_add').row();
+  channels.forEach(channel => {
+    keyboard.text(`🗑 ${channel.handle}`, `settings_channel_remove_${channel.channelId}`).row();
+  });
+  return keyboard.text('◀️ Назад', 'settings_channels_back');
+}
+
+export async function showChannelsMenu(ctx, edit = false) {
+  const watchedChannels = await listWatchedChannels();
+  setResearchTelegramChannels(watchedChannels);
+  const channels = watchedChannels.length
+    ? watchedChannels.map(channel =>
+      `• <b>${channel.title}</b>\n  <code>${channel.handle}</code> · ID: <code>${channel.channelId}</code>`).join('\n')
+    : 'Список каналов пуст.';
+  const options = { parse_mode: 'HTML', reply_markup: buildChannelsKeyboard(watchedChannels) };
+  const text = `<b>📡 Просматриваемые Telegram-каналы</b>\n\n${channels}`;
+  if (edit && ctx.callbackQuery?.message) await ctx.editMessageText(text, options);
+  else await ctx.reply(text, options);
+}
+
 export async function showSettingsMenu(ctx) {
   const s = getSignalSettings(ctx);
   const t = getTokenDiscoveryFilters(ctx); // для краткости назовем t
@@ -53,6 +100,10 @@ export async function showSettingsMenu(ctx) {
     .text(`⏱ Age: ${t.ageMinutes[0]}-${t.ageMinutes[1]}m`, 'settings_edit_token_ageMinutes')
     .row()
     .text(`Фильтры ${ctx.session.isDisableFiltr ? 'отключены' : 'включены'}`, 'settings_disable_filters')
+    .text('🤖 Модели', 'settings_models')
+    .row()
+    .text(`📡 Каналы (${RESEARCH_TELEGRAM_CHANNELS.length})`, 'settings_channels')
+    .row()
     .text('◀️ Назад в меню', 'settings_back_main');
 
   const text = `<b>⚙️ Настройки сигналов</b>\n\n` +
@@ -67,6 +118,86 @@ export async function showSettingsMenu(ctx) {
 
   await ctx.reply(text, { parse_mode: 'HTML', reply_markup: keyboard });
 }
+
+settingsComposer.callbackQuery('settings_models', async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => { });
+  await showModelsMenu(ctx);
+});
+
+settingsComposer.callbackQuery('settings_channels', async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => {});
+  await showChannelsMenu(ctx);
+});
+
+settingsComposer.callbackQuery('settings_channels_add', async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => {});
+  ctx.session.settingsStep = 'researchChannelAdd';
+  await ctx.reply('Введите название канала, например <code>биржевой спекулянт</code>. Также можно отправить <code>@username</code> или ссылку t.me.', { parse_mode: 'HTML' });
+});
+
+settingsComposer.callbackQuery(/^settings_channel_pick_(\d+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => {});
+  try {
+    const index = Number(ctx.match[1]);
+    const candidate = ctx.session?.channelSearchCandidates?.[index];
+    if (!candidate) return ctx.reply('❌ Результаты поиска устарели. Нажмите «Добавить канал» ещё раз.');
+    const { channel, added } = await addResolvedWatchedChannel(candidate);
+    ctx.session.channelSearchCandidates = null;
+    ctx.session.settingsStep = null;
+    const watchedChannels = await listWatchedChannels();
+    setResearchTelegramChannels(watchedChannels);
+    await ctx.reply(added ? `✅ Канал «${channel.title}» добавлен.` : `ℹ️ Канал «${channel.title}» уже добавлен.`);
+    return showChannelsMenu(ctx);
+  } catch (error) {
+    console.error('Failed to select watched Telegram channel:', error);
+    return ctx.reply(`❌ Не удалось добавить выбранный канал: ${error.message}`);
+  }
+});
+
+settingsComposer.callbackQuery(/^settings_channel_remove_(\d+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => {});
+  await removeWatchedChannel(ctx.match[1]);
+  await showChannelsMenu(ctx, true);
+});
+
+settingsComposer.callbackQuery('settings_channels_back', async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => {});
+  await showSettingsMenu(ctx);
+});
+
+settingsComposer.callbackQuery(/^settings_model_(\d+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => { });
+  const index = Number(ctx.match[1]);
+  if (!OPENROUTER_FREE_MODELS[index]) return showModelsMenu(ctx, true);
+  const keyboard = new InlineKeyboard()
+    .text('🗑 Удалить', `settings_model_delete_${index}`)
+    .text('◀️ Назад', 'settings_model_back');
+  await ctx.editMessageText(`<b>Модель</b>\n<code>${OPENROUTER_FREE_MODELS[index]}</code>`, { parse_mode: 'HTML', reply_markup: keyboard });
+});
+
+settingsComposer.callbackQuery(/^settings_model_delete_(\d+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery('Модель удалена').catch(() => { });
+  const index = Number(ctx.match[1]);
+  if (index >= 0 && index < OPENROUTER_FREE_MODELS.length) OPENROUTER_FREE_MODELS.splice(index, 1);
+  await showModelsMenu(ctx, true);
+});
+
+settingsComposer.callbackQuery('settings_models_back', async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => { });
+  await ctx.editMessageText('Возвращаемся в настройки…').catch(() => { });
+  await showSettingsMenu(ctx);
+});
+
+settingsComposer.callbackQuery('settings_model_back', async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => { });
+  await showModelsMenu(ctx, true);
+});
+
+settingsComposer.callbackQuery('settings_models_add', async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => { });
+  ctx.session.settingsStep = 'openrouterModelsAdd';
+  await ctx.reply('Введите одну или несколько моделей через пробел.');
+});
 
 // --- Кнопки меню настроек ---
 settingsComposer.callbackQuery(/^settings_edit_token_(.+)$/, async (ctx) => {
@@ -109,6 +240,61 @@ settingsComposer.on('message:text', async (ctx, next) => {
   if (!step) return next();
 
   const text = ctx.message.text.trim();
+
+  if (step === 'openrouterModelsAdd') {
+    const models = text.split(/\s+/).filter(Boolean);
+    let added = 0;
+    for (const model of models) {
+      if (!OPENROUTER_FREE_MODELS.includes(model)) {
+        OPENROUTER_FREE_MODELS.push(model);
+        added += 1;
+      }
+    }
+    ctx.session.settingsStep = null;
+    await ctx.reply(`✅ Добавлено моделей: ${added}`);
+    return showModelsMenu(ctx);
+  }
+
+  if (step === 'researchChannelAdd') {
+    try {
+      await ctx.reply('🔎 Ищу канал среди доступных MTProto-диалогов…');
+      let result;
+      if (/^(?:@|https?:\/\/(?:www\.)?t\.me\/)/i.test(text)) {
+        result = await addWatchedChannel(text);
+      } else {
+        const candidates = await findWatchedChannelCandidates(text);
+        if (!candidates.length) {
+          return ctx.reply('❌ Канал не найден. Проверьте, что аккаунт MTProto подписан на него, и попробуйте другое название.');
+        }
+        const exact = candidates.filter(candidate => candidate.exact);
+        if (exact.length === 1) result = await addResolvedWatchedChannel(exact[0]);
+        else if (candidates.length === 1) result = await addResolvedWatchedChannel(candidates[0]);
+        else {
+          ctx.session.channelSearchCandidates = candidates;
+          const keyboard = new InlineKeyboard();
+          candidates.forEach((candidate, index) => {
+            const suffix = candidate.username ? ` @${candidate.username}` : '';
+            keyboard.text(`${candidate.title}${suffix}`, `settings_channel_pick_${index}`).row();
+          });
+          return ctx.reply('Найдено несколько каналов. Выберите нужный:', { reply_markup: keyboard });
+        }
+      }
+      const { channel, added } = result;
+      ctx.session.settingsStep = null;
+      const watchedChannels = await listWatchedChannels();
+      setResearchTelegramChannels(watchedChannels);
+      await ctx.reply(
+        added
+          ? `✅ Канал ${channel.handle} добавлен. ID: <code>${channel.channelId}</code>`
+          : `ℹ️ Канал ${channel.handle} уже есть в списке.`,
+        { parse_mode: 'HTML' },
+      );
+      return showChannelsMenu(ctx);
+    } catch (error) {
+      console.error('Failed to add watched Telegram channel:', error);
+      return ctx.reply(`❌ Не удалось добавить канал: ${error.message}`);
+    }
+  }
 
   // --- ЛОГИКА ДЛЯ ДИАПАЗОНОВ (Web3 Filters) ---
   if (step.startsWith('tokenDiscovery.')) {

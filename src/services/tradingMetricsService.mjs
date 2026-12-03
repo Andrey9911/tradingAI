@@ -4,8 +4,9 @@ import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const ROOT_DIR = path.resolve(path.dirname(__filename), '..', '..');
-const DEFAULT_METRICS_FILE = path.join(ROOT_DIR, 'data', 'trading-metrics.json');
-const DEFAULT_DRAFTS_FILE = path.join(ROOT_DIR, 'data', 'trading-post-basket.json');
+const DATA_DIR = process.env.DATA_DIR || path.join(ROOT_DIR, 'data');
+const DEFAULT_METRICS_FILE = path.join(DATA_DIR, 'trading-metrics.json');
+const DEFAULT_DRAFTS_FILE = path.join(DATA_DIR, 'trading-post-basket.json');
 
 function safeJsonParse(text, fallback) {
   try {

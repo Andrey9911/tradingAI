@@ -2,12 +2,13 @@ import { Composer, Keyboard, InlineKeyboard } from 'grammy';
 import { showAssets } from './assets.mjs';
 import { showLimitOrders } from './orders.mjs';
 import { runSignalSearch, runUserSignalAnalysis } from './signals.mjs';
-import { showSettingsMenu } from './settings.mjs';
+import { showChannelsMenu, showSettingsMenu } from './settings.mjs';
 // import { runAiSignal } from './aiSignalComposer.mjs';
 import { runWeb3Discovery } from './web3Discovery.mjs';
 import { showAutopostingMenu } from './autoposting.mjs';
 import { getAssetType } from './signals.mjs';
 import { runTradeBehaviorAnalysis } from './tradeBehaviorAnalysis.mjs';
+import { macroSessionManager } from '../services/macroSessionManager.mjs';
 
 
 export const mainMenuComposer = new Composer();
@@ -22,6 +23,8 @@ export function buildMainMenuKeyboard() {
     .text('📣 Автопостинг').row()
     .text('⚡ Позиции (фьючи)')
     .text('📊 Анализ сделок').row()
+    .text('📋 Журнал макро-данных').row()
+    .text('📡 Просматриваемые каналы').row()
     .resized();
 }
 
@@ -34,6 +37,74 @@ export async function sendMainMenu(ctx) {
   await ctx.reply(`👋 Торговый ассистент Bybit${mtproto}\nВыберите действие:`, {
     reply_markup: buildMainMenuKeyboard(),
   });
+}
+
+/** Formats a nullable numeric value without expanding the Telegram report. */
+function compactNumber(value, digits = 2) {
+  return Number.isFinite(value) ? Number(value).toFixed(digits) : '—';
+}
+
+/** Formats one market snapshot row with price, velocity, and momentum integral. */
+function formatMarketLine(label, market) {
+  if (!market) return `${label}: нет данных`;
+  return `${label} ${compactNumber(market.price)} | v ${compactNumber(market.momentum?.velocityPctPerHour)}%/ч | Σ ${compactNumber(market.momentum?.cumulativeReturnPct)}%`;
+}
+
+/** Splits a long journal report below Telegram's 4096-character hard limit. */
+function splitTelegramText(text, maxLength = 3800) {
+  const chunks = [];
+  let rest = text;
+  while (rest.length > maxLength) {
+    const boundary = Math.max(rest.lastIndexOf('\n', maxLength), 1);
+    chunks.push(rest.slice(0, boundary));
+    rest = rest.slice(boundary).trimStart();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+/** Builds a compact transparent diagnostic report from the macro session snapshot. */
+export function buildMacroJournalReport(snapshot) {
+  const status = source => snapshot.sourceStatus[source]?.status || 'ожидание';
+  const events = snapshot.calendar.slice(0, 3).map(event => `• ${event.event} — ${event.date || 'дата не указана'} | пр.: ${event.estimate ?? '—'} / пред.: ${event.previous ?? '—'}`).join('\n') || '• События не получены';
+  const fred = snapshot.fred || {};
+  const historical = snapshot.historical;
+  const logs = snapshot.logs.map(item => `• ${item.timestamp.slice(11, 19)} ${item.source}: ${item.status}, ${item.records} зап., ${item.latencyMs}мс${item.message ? ` (${item.message.slice(0, 70)})` : ''}`).join('\n') || '• Запросов ещё не было';
+  return [
+    '📋 Журнал макро-данных',
+    `Сессия: ${snapshot.generatedAt}`,
+    `Кэш рынка: ${snapshot.marketUpdatedAt || '—'} | TTL: ${snapshot.market?.ttlMs ? `${snapshot.market.ttlMs / 60000} мин` : '—'}${snapshot.market?.activePolling ? ' (активный режим)' : ''}`,
+    `Источники: CCXT ${status('CCXT')} | Yahoo ${status('Yahoo Finance')} | FRED ${status('FRED')} | Finnhub ${status('Finnhub')}`,
+    '',
+    'Ближайшие события:', events,
+    '',
+    'Срез и импульс за 1ч:',
+    formatMarketLine('BTC', snapshot.market?.markets?.btc),
+    formatMarketLine('WTI', snapshot.market?.markets?.wti),
+    formatMarketLine('Brent', snapshot.market?.markets?.brent),
+    formatMarketLine('Золото', snapshot.market?.markets?.gold),
+    formatMarketLine('S&P 500', snapshot.market?.markets?.sp500),
+    '',
+    'FRED (последнее):',
+    `Ставка ФРС: ${compactNumber(fred.fedFundsRate?.value)} (${fred.fedFundsRate?.date || '—'})`,
+    `CPI: ${compactNumber(fred.cpi?.value)} (${fred.cpi?.date || '—'})`,
+    `Баланс ФРС: ${compactNumber(fred.fedBalanceSheet?.value)} (${fred.fedBalanceSheet?.date || '—'})`,
+    '',
+    'Историческая сверка:',
+    historical ? `Событие: ${historical.event.name}; параллелей: ${historical.summary.cases}; совпадений текущего шаблона: ${snapshot.comparison.matchingCases}; средн. пост-BTC: ${compactNumber(snapshot.comparison.btcAveragePostMovePct)}%; ${snapshot.comparison.anomaly || 'аномалий не выявлено'}` : 'Исторические параллели пока недоступны.',
+    '',
+    'Последние запросы:', logs,
+  ].join('\n');
+}
+
+/** Requests a fresh macro session snapshot and sends its journal report in Telegram-safe chunks. */
+export async function showMacroJournal(ctx, { force = false } = {}) {
+  const snapshot = await macroSessionManager.getSnapshot({ force, forceHistorical: force });
+  const chunks = splitTelegramText(buildMacroJournalReport(snapshot));
+  const keyboard = new InlineKeyboard().text('🔄 Обновить принудительно', 'macro_journal_refresh');
+  for (let index = 0; index < chunks.length; index += 1) {
+    await ctx.reply(chunks[index], index === chunks.length - 1 ? { reply_markup: keyboard } : undefined);
+  }
 }
 
 // Команда /start
@@ -88,6 +159,9 @@ mainMenuComposer.on('message:text', async (ctx, next) => {
   if (ctx.message.text === '⚙️ Настройки') {
     await showSettingsMenu(ctx);
   }
+  if (ctx.message.text === '📡 Просматриваемые каналы') {
+    await showChannelsMenu(ctx);
+  }
 
 
 
@@ -106,6 +180,9 @@ mainMenuComposer.on('message:text', async (ctx, next) => {
   if (ctx.message.text === '📊 Анализ сделок') {
     await runTradeBehaviorAnalysis(ctx);
   }
+  if (ctx.message.text === '📋 Журнал макро-данных') {
+    await showMacroJournal(ctx);
+  }
   if (ctx.message.text === '🤖 AI анализ мемок') {
     // await runAiSignal(ctx);  //TODO: Добавить обработку мемок
     await ctx.reply('🤖 AI анализ мемок');
@@ -114,6 +191,13 @@ mainMenuComposer.on('message:text', async (ctx, next) => {
   }
   return next();
 });
+
+/** Handles manual macro journal refresh independently from existing menu callbacks. */
+mainMenuComposer.callbackQuery('macro_journal_refresh', async (ctx) => {
+  await ctx.answerCallbackQuery({ text: 'Обновляю макро-данные…' }).catch(() => {});
+  await showMacroJournal(ctx, { force: true });
+});
+
 mainMenuComposer.callbackQuery(/^menu_/, async (ctx) => {
   // Важно: ответ на callback нужно отправлять быстро.
   // Иначе Telegram успевает "протухнуть" query и grammy кидает 400.

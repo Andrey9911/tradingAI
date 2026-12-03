@@ -4,9 +4,12 @@ import { z } from 'zod';
  * Бесплатные модели OpenRouter (порядок = приоритет).
  * Переопределение: OPENROUTER_FREE_MODELS="model/a:free,model/b:free"
  */
-export const OPENROUTER_FREE_MODELS = [
+export let OPENROUTER_FREE_MODELS = [
   'openrouter/free',
-  'minimax/minimax-m3.1-flash:free',
+  'recursive/flint-v1.0:free',
+  'google/gemma-4-26b-a4b-it:free',
+  'recursive/flint-v1.1:free',
+  'baidu/ernie-5.5-flash-preview:free'
 ];
 
 const ROTATE_STATUSES = new Set([408, 429, 502, 503, 504]);
@@ -67,11 +70,45 @@ const aiResponseSchema = z.object({
   ),
 });
 
+const discoveredAnalysisSchema = z.object({
+  verdict: z.enum(['ПОКУПАТЬ', 'ПРОДАВАТЬ', 'ЖДАТЬ', 'ИЗБЕГАТЬ']),
+  riskLevel: z.enum(['LOW', 'MEDIUM', 'HIGH']),
+  reason: z.string().trim().min(1).max(500),
+  trendStructure: z.array(z.string().trim().min(1).max(240)).max(4),
+  sentimentRisks: z.array(z.string().trim().min(1).max(240)).max(3),
+  keyLevels: z.object({
+    support: z.array(z.string().trim().min(1).max(80)).max(3),
+    resistance: z.array(z.string().trim().min(1).max(80)).max(3),
+    critical: z.array(z.string().trim().min(1).max(180)).max(3),
+  }),
+  actionPlan: z.object({
+    long: z.string().trim().min(1).max(240),
+    short: z.string().trim().min(1).max(240),
+  }),
+  dataLimitations: z.array(z.string().trim().min(1).max(180)).max(3),
+});
+
+function createFallbackAnalysis(riskLevel, reason) {
+  return {
+    verdict: 'ЖДАТЬ',
+    riskLevel: ['LOW', 'MEDIUM', 'HIGH'].includes(riskLevel) ? riskLevel : 'MEDIUM',
+    reason: String(reason || 'Недостаточно данных для структурированного вывода.').slice(0, 500),
+    trendStructure: [],
+    sentimentRisks: [],
+    keyLevels: { support: [], resistance: [], critical: [] },
+    actionPlan: {
+      long: 'Нет подтвержденного условия входа; дождаться сигнала.',
+      short: 'Нет подтвержденного условия входа; дождаться сигнала.',
+    },
+    dataLimitations: [],
+  };
+}
+
 export class AIService {
   constructor() {
     this.apiUrl = 'https://openrouter.ai/api/v1/chat/completions';
     this.apiKey = process.env.OPENROUTER_API_KEY;
-    this.models = parseModelsFromEnv() ?? [...OPENROUTER_FREE_MODELS];
+    this.models = parseModelsFromEnv() ?? OPENROUTER_FREE_MODELS;
     this.generatedPostsCache = {}; // In-Memory Cache для сгенерированных постов
   }
 
@@ -516,16 +553,29 @@ ${newsBlock}
       }
     }
 
+    prompt += `\n\nФОРМАТ ОТВЕТА (строго JSON, без markdown):\n{
+  "verdict": "ПОКУПАТЬ|ПРОДАВАТЬ|ЖДАТЬ|ИЗБЕГАТЬ",
+  "riskLevel": "LOW|MEDIUM|HIGH",
+  "reason": "краткий итог до 500 символов",
+  "trendStructure": ["до 4 коротких наблюдений по таймфреймам/EMA и BTC, только если данные есть"],
+  "sentimentRisks": ["до 3 подтвержденных данными факторов сентимента/риска"],
+  "keyLevels": { "support": ["уровень или диапазон"], "resistance": ["уровень или диапазон"], "critical": ["условие и уровень"] },
+  "actionPlan": { "long": "условие или почему вход не подтвержден", "short": "условие или почему вход не подтвержден" },
+  "dataLimitations": ["только существенные отсутствующие данные"]
+}
+Не выдумывай метрики или уровни: уровни указывай только если они явно есть во входных данных; иначе оставь соответствующий массив пустым. При отсутствии подтвержденного сценария укажи ожидание в actionPlan. Не смешивай ИЗБЕГАТЬ (не входить из-за риска) с ЖДАТЬ (нужны подтверждения). Все текстовые поля — на русском и короткими фразами.`;
+
     try {
       const data = await this.chatWithModelFallback({
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 50000,
         temperature: 0.4,
+        response_format: { type: 'json_object' },
       }, onStatusUpdate);
       const raw = data?.choices?.[0]?.message?.content?.trim() || '';
       const jsonMatch = raw.match(/\{[\s\S]*\}/);
       if (!jsonMatch) {
-        return { verdict: 'ЖДАТЬ', riskLevel: riskLevel !== 'UNKNOWN' ? riskLevel : 'MEDIUM', reason: raw.slice(0, 500) || 'ИИ не вернул структурированный ответ.' };
+        return createFallbackAnalysis(riskLevel, raw.slice(0, 500) || 'ИИ не вернул структурированный ответ.');
       }
 
       const parsed = JSON.parse(jsonMatch[0]);
@@ -537,16 +587,27 @@ ${newsBlock}
       else if (['SELL', 'ПРОДАВАТЬ', 'ПРОДАЖА', 'SHORT', 'ШОРТ'].includes(verdictRaw)) verdict = 'ПРОДАВАТЬ';
       else if (['AVOID', 'ИЗБЕГАТЬ', 'ОПАСНО'].includes(verdictRaw)) verdict = 'ИЗБЕГАТЬ';
       else if (['WAIT', 'ЖДАТЬ', 'ОЖИДАНИЕ'].includes(verdictRaw)) verdict = 'ЖДАТЬ';
-      else verdict = verdictRaw || 'ЖДАТЬ';
 
-      return {
+      const normalized = discoveredAnalysisSchema.safeParse({
+        ...parsed,
         verdict,
         riskLevel: riskRaw === 'LOW' ? 'LOW' : riskRaw === 'HIGH' ? 'HIGH' : 'MEDIUM',
-        reason: String(parsed.reason || '').slice(0, 1000),
+        trendStructure: Array.isArray(parsed.trendStructure) ? parsed.trendStructure : [],
+        sentimentRisks: Array.isArray(parsed.sentimentRisks) ? parsed.sentimentRisks : [],
+        keyLevels: parsed.keyLevels || {},
+        actionPlan: parsed.actionPlan || {},
+        dataLimitations: Array.isArray(parsed.dataLimitations) ? parsed.dataLimitations : [],
+      });
+      if (!normalized.success) {
+        console.warn('evaluateDiscoveredToken: invalid structured response', normalized.error.issues);
+        return createFallbackAnalysis(riskLevel, String(parsed.reason || 'Структура ответа ИИ не прошла проверку.').slice(0, 500));
+      }
+      return {
+        ...normalized.data,
       };
     } catch (err) {
       console.error('evaluateDiscoveredToken:', err);
-      return { verdict: 'ЖДАТЬ', riskLevel: riskLevel !== 'UNKNOWN' ? riskLevel : 'MEDIUM', reason: 'Ошибка AI-анализа.' };
+      return createFallbackAnalysis(riskLevel, 'Ошибка AI-анализа.');
     }
   }
 
@@ -674,6 +735,31 @@ ${pastPosts.map((post, index) => `${index + 1}. ${String(post).slice(0, 700)}`).
     }
     
     return JSON.parse(jsonMatch[0]);
+  }
+
+  /** Суммаризирует свежие посты из Telegram-каналов, извлекая важные инсайты по токенам и рискам. */
+  async analyzeSignalNews(posts = [], ticker = '') {
+    if (!posts.length) return null;
+    const prompt = `Ты аналитик крипторынка. Оцени только приведенные новости за последние часы и объясни, как они могут повлиять на крипторынок и ${ticker || 'анализируемый актив'} в ближайшей перспективе. Не утверждай причинность, если посты ее не подтверждают. Отдельно укажи, за какими инструментами или событиями стоит наблюдать для уточнения картины. Ответ строго по-русски и только JSON: {"main verdict":"одно короткое предложение","description verdict":"обоснование и что мониторить"}.\n\nНовости:\n${JSON.stringify(posts.map(post => ({ date: post.date, channel: post.channel, text: post.text })), null, 2)}`;
+    try {
+      const data = await this.chatWithModelFallback({
+        messages: [{ role: 'user', content: prompt }],
+        max_tokens: 900,
+        temperature: 0.25,
+        response_format: { type: 'json_object' },
+      });
+      const raw = data?.choices?.[0]?.message?.content?.trim() || '';
+      const match = raw.match(/\{[\s\S]*\}/);
+      if (!match) return null;
+      const parsed = JSON.parse(match[0]);
+      const mainVerdict = String(parsed['main verdict'] || parsed.mainVerdict || '').trim();
+      const descriptionVerdict = String(parsed['description verdict'] || parsed.descriptionVerdict || '').trim();
+      if (!mainVerdict || !descriptionVerdict) return null;
+      return { mainVerdict: mainVerdict.slice(0, 300), descriptionVerdict: descriptionVerdict.slice(0, 1400) };
+    } catch (err) {
+      console.error('analyzeSignalNews:', err);
+      return null;
+    }
   }
 
   /** Суммаризирует свежие посты из Telegram-каналов, извлекая важные инсайты по токенам и рискам. */

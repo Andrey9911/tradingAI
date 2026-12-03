@@ -4,3 +4,6 @@
 /data/trading-metrics.json
 /data/trading-post-basket.json
 /session.txt
+/storage/signals/
+/data/watched-telegram-channels.json
+/data/signal-offline-store.json*

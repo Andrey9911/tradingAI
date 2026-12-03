@@ -1,5 +1,20 @@
 const DEFAULT_SETTINGS = { apiBaseUrl: 'http://localhost:3333', extensionToken: '', telegramUserId: '' };
 
+//Подключение обработчика откладки для вебсокетов (для сигналов)
+function attachDebugger(tabId) {
+  chrome.debugger.attach({ tabId }, '1.3', () => {
+    chrome.debugger.sendCommand({ tabId }, 'Network.enable');
+  });
+  chrome.debugger.onEvent.addListener((source, method, params) => {
+    if (method === 'Network.webSocketFrameReceived') {
+      const payload = params.response.payloadData;
+      if (payload.includes('{"type":"signal"')) {
+        const signal = JSON.parse(payload);
+        return signal;
+      }
+    }
+  });
+}
 async function settings() {
   const stored = await chrome.storage.local.get('settings');
   return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
@@ -63,6 +78,7 @@ async function macroData() {
   return data;
 }
 
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     switch (message.type) {
@@ -86,9 +102,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 80 });
         sendResponse({ ok: true, image }); break;
       }
-      case 'ANALYZE_SCREENSHOT': {
+      case 'LOAD_MARKET_DATA': {
+        const tab = await activeTab();
+        console.log('Подключение обработчика откладки...');
+        attachDebugger(tab.id);break;
+
         const result = await api('/api/extension/vision', { method: 'POST', body: JSON.stringify(message.payload) });
         sendResponse({ ok: true, verdict: result.verdict }); break;
+        
       }
       case 'GET_MACRO': sendResponse({ ok: true, data: await macroData() }); break;
       case 'GET_ARCHIVE': {
@@ -119,4 +140,4 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
   })().catch((error) => sendResponse({ ok: false, error: error.message }));
   return true;
-});
+})

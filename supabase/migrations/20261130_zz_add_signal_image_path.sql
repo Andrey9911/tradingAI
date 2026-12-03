@@ -1,0 +1,2 @@
+ALTER TABLE signals
+  ADD COLUMN IF NOT EXISTS image_path TEXT NULL;

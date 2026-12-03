@@ -1,6 +1,7 @@
 import { AuthService } from '../services/authService.mjs';
 import { BybitService, getLiquidityLine } from '../services/bybitService.mjs';
 import { AIService } from '../services/aiService.mjs';
+import { TelegramScraperService } from '../services/telegramScraperService.mjs';
 import { InlineKeyboard } from 'grammy';
 import { getNewsSentiment } from '../services/searchNews/searchNews.mjs';
 import { TokenDiscoveryService } from '../services/tokenDiscoveryService.mjs';
@@ -9,6 +10,8 @@ import { GeckoOhlcvService } from '../services/geckoOhlcvService.mjs';
 import { getTopTrades } from '../services/topTradesService.mjs';
 import ccxt from 'ccxt';
 import { RSI, EMA } from 'technicalindicators';
+import { createSignal, getWaitingSignals, updateSignalStatus, ensureSignalDatabaseConnection } from '../db/supabaseClient.mjs';
+import { runTelegramSignalIngestion } from '../services/telegramSignalIngestionService.mjs';
 
 const DEFAULT_SIGNAL_SETTINGS = {
   /** спред для сигнала на продажу (>= %) */
@@ -18,6 +21,142 @@ const DEFAULT_SIGNAL_SETTINGS = {
   /** Не рассматривать «покупку» по монетам, где позиция крупнее (USDT) */
   holdSkipUsd: parseFloat(process.env.SIGNAL_HOLD_SKIP_USD || '10'),
 };
+
+const SIGNAL_WAITING_TTL_HOURS = Math.max(
+  1,
+  Number.parseFloat(process.env.SIGNAL_WAITING_TTL_HOURS || '24') || 24,
+);
+
+function normalizeBybitSignalSymbol(symbol) {
+  const normalized = String(symbol || '')
+    .trim()
+    .toUpperCase()
+    .split(':')[0]
+    .replace(/[^A-Z0-9]/g, '');
+  return normalized.endsWith('USDT') ? normalized : `${normalized}USDT`;
+}
+
+function isPoiInvalidated(signal, currentPrice) {
+  const poiLow = signal.poi_low == null ? null : Number(signal.poi_low);
+  const poiHigh = signal.poi_high == null ? null : Number(signal.poi_high);
+  if (signal.direction === 'long') return poiLow != null && currentPrice < poiLow;
+  return poiHigh != null && currentPrice > poiHigh;
+}
+
+function confirmsDirection(direction, verdict) {
+  const normalized = String(verdict || '').trim().toUpperCase();
+  return direction === 'long'
+    ? ['BUY', 'LONG', 'ПОКУПАТЬ', 'ПОКУПКА', 'ЛОНГ'].includes(normalized)
+    : ['SELL', 'SHORT', 'ПРОДАВАТЬ', 'ПРОДАЖА', 'ШОРТ'].includes(normalized);
+}
+
+function statusFromAnalysis(direction, verdict) {
+  if (confirmsDirection(direction, verdict)) return 'CONFIRMED';
+  const normalized = String(verdict || '').trim().toUpperCase();
+  if (['WAIT', 'ЖДАТЬ', 'ОЖИДАНИЕ'].includes(normalized) || !normalized) return 'WAITING';
+  return 'INVALIDATED';
+}
+
+/** Rechecks persisted WAITING signals with the existing Bybit and AI service instances. */
+//перепроверка сигналов WAITING с помощью Bybit и AI
+export async function checkWaitingSignals({
+  bybit,
+  ai,
+  repository = { getWaitingSignals, updateSignalStatus },
+  now = new Date(),
+  ttlHours = SIGNAL_WAITING_TTL_HOURS,
+  confirmationMovePct = Number(process.env.SIGNAL_CONFIRMATION_MOVE_PCT || 5),
+  recheckMinutes = Number(process.env.SIGNAL_RECHECK_MINUTES || 15),
+  onStatusUpdate = null,
+} = {}) {
+  const waitingSignals = await repository.getWaitingSignals();
+  const results = [];
+  const expiresAfterMs = ttlHours * 60 * 60 * 1000;
+  if (!(confirmationMovePct > 0) || !Number.isFinite(confirmationMovePct)) throw new TypeError('confirmationMovePct must be positive');
+  if (!(recheckMinutes > 0) || !Number.isFinite(recheckMinutes)) throw new TypeError('recheckMinutes must be positive');
+  if (!(ttlHours > 0) || !Number.isFinite(ttlHours)) throw new TypeError('ttlHours must be positive');
+  const persist = async (signal, status, options) => {
+    const saved = await repository.updateSignalStatus(signal.id, status, options);
+    if (!saved) throw new Error(`Signal ${signal.id}: status was not persisted`);
+  };
+
+  for (const signal of waitingSignals) {
+    if (signal.status !== 'WAITING') continue;
+    try {
+      const createdAt = Date.parse(signal.created_at);
+      if (Number.isFinite(createdAt) && now.getTime() - createdAt >= expiresAfterMs) {
+        await persist(signal, 'EXPIRED');
+        results.push({ signal, status: 'EXPIRED' });
+        continue;
+      }
+
+      const symbol = normalizeBybitSignalSymbol(signal.symbol);
+      let category = 'spot';
+      let instrument = await bybit.getInstrumentInfo(symbol, category);
+      if (!instrument) {
+        category = 'linear';
+        instrument = await bybit.getInstrumentInfo(symbol, category);
+      }
+      if (!instrument) {
+        results.push({ signal, status: 'WAITING', reason: 'instrument_not_found' });
+        continue;
+      }
+
+      const ticker = await bybit.getTicker(symbol, category);
+      const currentPrice = Number(ticker?.lastPrice);
+      if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
+        results.push({ signal, status: 'WAITING', reason: 'ticker_unavailable' });
+        continue;
+      }
+
+      if (isPoiInvalidated(signal, currentPrice)) {
+        await persist(signal, 'INVALIDATED');
+        results.push({ signal, status: 'INVALIDATED', currentPrice });
+        continue;
+      }
+
+      const entryPrice = Number(signal.entry_price);
+      if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+        results.push({ signal, status: 'WAITING', reason: 'invalid_entry_price' });
+        continue;
+      }
+      const movePct = (currentPrice / entryPrice - 1) * 100 * (signal.direction === 'short' ? -1 : 1);
+      if (movePct >= confirmationMovePct) {
+        await persist(signal, 'CONFIRMED');
+        results.push({ signal, status: 'CONFIRMED', currentPrice, movePct, reason: 'price_move' });
+        continue;
+      }
+      if (Date.parse(signal.next_check_at) > now.getTime()) {
+        results.push({ signal, status: 'WAITING', currentPrice, reason: 'not_due' });
+        continue;
+      }
+
+      const analysis = await ai.evaluateDiscoveredToken({
+        ticker: symbol,
+        direction: signal.direction.toUpperCase(),
+        description: `Повторная проверка WAITING-сигнала. Entry: ${signal.entry_price}; POI: ${signal.poi_low ?? '—'}–${signal.poi_high ?? '—'}.`,
+        market: { ...ticker, currentPrice },
+        technical_analysis: {
+          entryPrice: Number(signal.entry_price),
+          poiLow: signal.poi_low == null ? null : Number(signal.poi_low),
+          poiHigh: signal.poi_high == null ? null : Number(signal.poi_high),
+        },
+        cex_analysis: { route: 'CEX_ONLY', exchange: 'Bybit', symbol, category, instrument },
+      }, onStatusUpdate);
+
+      const status = statusFromAnalysis(signal.direction, analysis?.verdict);
+      await persist(signal, status, status === 'WAITING'
+        ? { nextCheckAt: new Date(now.getTime() + recheckMinutes * 60000).toISOString() }
+        : undefined);
+      results.push({ signal, status, currentPrice, analysis });
+    } catch (error) {
+      console.error(`checkWaitingSignals: failed for signal ${signal.id}:`, error);
+      results.push({ signal, status: 'WAITING', reason: 'check_failed' });
+    }
+  }
+
+  return results;
+}
 
 const STABLE_BASE = new Set([
   'USDT',
@@ -260,6 +399,7 @@ function getSignalSettings(ctx) {
  * Поиск сигналов: продажа по портфелю + ИИ по топ-ликвидным парам без крупной позиции
  */
 export async function runSignalSearch(ctx) {
+  await ensureSignalDatabaseConnection();
   const settings = getSignalSettings(ctx);
   const userId = ctx.from.id;
   let keys;
@@ -297,7 +437,25 @@ export async function runSignalSearch(ctx) {
 
   const loading = await ctx.reply('⏳ Сканирую сигналы (портфель + топ объёма + ИИ)…');
 
+ 
   try {
+    // Запускаем фоновый процесс сканирования сигналов в Telegram
+    void runTelegramSignalIngestion()
+      .then(results => console.log('Telegram signal ingestion completed:', results))
+      .catch(error => console.error('Telegram signal ingestion failed:', error));
+
+       //Анализируем сигналы WAITING, которые уже есть в базе
+    const waitingResults = await checkWaitingSignals({ bybit, ai, onStatusUpdate: updateStatus });
+    const confirmed = waitingResults.filter(result => result.status === 'CONFIRMED');
+    await updateStatus(`🗂 WAITING-сигналы: проверено ${waitingResults.length}, подтверждено ${confirmed.length}`);
+    for (const result of confirmed) {
+      await ctx.reply(
+        `✅ Сигнал ${escapeHtml(result.signal.symbol)} (${result.signal.direction.toUpperCase()}) подтверждён. Текущая цена: ${escapeHtml(result.currentPrice)}.`,
+        { parse_mode: 'HTML' },
+      );
+    }
+
+    // Продолжаем поиск новых сигналов по критериям рынка
     const balances = await bybit.getSpotBalances();
     const holdings = balances.filter(
       b =>
@@ -590,6 +748,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
   try {
     const bybit = new BybitService(keys.apiKey, keys.apiSecret);
     const ai = new AIService();
+    const telegramScraper = new TelegramScraperService();
     
     // Smart Input Resolver: detect if ticker is a contract address
     const isAddress = /^0x[a-fA-F0-9]{40}$/.test(ticker.trim()) || /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(ticker.trim());
@@ -617,6 +776,11 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
 
     // 1. Быстрый сбор метрик Bybit и Технического анализа (ПАРАЛЛЕЛЬНО)
     await updateStatus('📊 Запрашиваю рыночные данные и вычисляю технический анализ...');
+    const signalNewsPostsPromise = telegramScraper.fetchRecentKeywordPosts({ hours: 4, limit: 5 })
+      .catch(err => {
+        console.error('Telegram signal news scraping failed:', err);
+        return [];
+      });
     const symbol = resolvedTicker.toUpperCase().endsWith('USDT') ? resolvedTicker.toUpperCase() : `${resolvedTicker.toUpperCase()}USDT`;
     const baseTicker = baseCoinFromSpotSymbol(symbol) || resolvedTicker;
     
@@ -742,7 +906,35 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       } : null
     };
 
-    const aiResponse = await ai.evaluateDiscoveredToken(aggregatedData, updateStatus);
+    const [aiResponse, signalNewsVerdict] = await Promise.all([
+      ai.evaluateDiscoveredToken(aggregatedData, updateStatus),
+      signalNewsPostsPromise.then(news => ai.analyzeSignalNews(Object.values(news), resolvedTicker)),
+    ]);
+
+    const normalizedDirection = String(direction || '').trim().toLowerCase();
+    const signalEntryPrice = Number(currentPrice ?? tokenData?.price);
+    const sourceMessageId = ctx.message?.message_id ?? ctx.callbackQuery?.message?.message_id;
+    if (
+      ['long', 'short'].includes(normalizedDirection)
+      && Number.isFinite(signalEntryPrice)
+      && ctx.chat?.id != null
+      && sourceMessageId != null
+    ) {
+      await createSignal({
+        channelId: ctx.chat.id,
+        messageId: sourceMessageId,
+        symbol,
+        direction: normalizedDirection,
+        entryPrice: signalEntryPrice,
+        poiLow: Number.isFinite(Number(technicalAnalysis?.support))
+          ? Number(technicalAnalysis.support)
+          : null,
+        poiHigh: Number.isFinite(Number(technicalAnalysis?.resistance))
+          ? Number(technicalAnalysis.resistance)
+          : null,
+        status: statusFromAnalysis(normalizedDirection, aiResponse?.verdict),
+      });
+    }
 
     // Форматирование Whale Tracker
     const chain = String(tokenData?.chain || '').toLowerCase().trim();
@@ -788,49 +980,81 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       dexTaReport += `\n`;
     }
 
-    let report = 'Вердикт загружается';
-    const vUpper = String(aiResponse.verdict || '').toUpperCase();
-    const aiStatusEmoji = ['BUY', 'ПОКУПАТЬ', 'ПОКУПКА'].includes(vUpper) ? '🟢' : (['SELL', 'ПРОДАВАТЬ', 'ПРОДАЖА'].includes(vUpper) ? '🔴' : (['AVOID', 'ИЗБЕГАТЬ'].includes(vUpper) ? '⛔' : '🟡'));
-    const aiStatusText = aiResponse.verdict;
-    const fullAiVerdictText = escapeHtml(aiResponse.reason);
+    const vUpper = String(aiResponse.verdict || '').trim().toUpperCase();
+    const verdictMap = {
+      BUY: ['🟢', 'ЛОНГ'], ПОКУПАТЬ: ['🟢', 'ЛОНГ'], ПОКУПКА: ['🟢', 'ЛОНГ'], LONG: ['🟢', 'ЛОНГ'], ЛОНГ: ['🟢', 'ЛОНГ'],
+      SELL: ['🔴', 'ШОРТ'], ПРОДАВАТЬ: ['🔴', 'ШОРТ'], ПРОДАЖА: ['🔴', 'ШОРТ'], SHORT: ['🔴', 'ШОРТ'], ШОРТ: ['🔴', 'ШОРТ'],
+      AVOID: ['⛔', 'ИЗБЕГАТЬ'], ИЗБЕГАТЬ: ['⛔', 'ИЗБЕГАТЬ'], WAIT: ['🟡', 'ЖДАТЬ'], ЖДАТЬ: ['🟡', 'ЖДАТЬ'], ОЖИДАНИЕ: ['🟡', 'ЖДАТЬ'],
+    };
+    const [verdictEmoji, verdictLabel] = verdictMap[vUpper] || ['🟡', 'ЖДАТЬ'];
+    const isDexAnalysis = analysisRoute !== 'CEX_ONLY' && tokenData;
+    const assetName = escapeHtml(isDexAnalysis ? tokenData.symbol : resolvedTicker.toUpperCase());
+    const exchangeName = isDexAnalysis ? escapeHtml(String(tokenData.dex || tokenData.chain || 'DEX').toUpperCase()) : 'Bybit';
+    const price = currentPrice ?? tokenData?.price;
+    const marketPrice = price != null && Number.isFinite(Number(price)) ? `<code>$${Number(price).toPrecision(8).replace(/\.?0+$/, '')}</code>` : '<code>—</code>';
+    const changeValue = change24h ?? tokenData?.priceChange24h;
+    const marketChange = changeValue != null && Number.isFinite(Number(changeValue))
+      ? `${Number(changeValue) > 0 ? '+' : ''}${Number(changeValue).toFixed(2)}%`
+      : '—';
+    const marketRsi = rsi14 != null && Number.isFinite(Number(rsi14)) ? Number(rsi14).toFixed(1) : '—';
+    const marketVolume = volumeSpike != null && Number.isFinite(Number(volumeSpike)) ? `${Number(volumeSpike).toFixed(2)}x` : '—';
+    const marketOi = deriv?.oiChangePct != null && Number.isFinite(Number(deriv.oiChangePct))
+      ? `${Number(deriv.oiChangePct) > 0 ? '+' : ''}${Number(deriv.oiChangePct).toFixed(2)}%` : '—';
+    const marketFunding = deriv?.fundingRate != null && Number.isFinite(Number(deriv.fundingRate))
+      ? `${Number(deriv.fundingRate).toFixed(4)}%` : '—';
+    const inlineCode = value => `<code>${escapeHtml(String(value))}</code>`;
+    const formatLevel = value => value != null && Number.isFinite(Number(value)) ? inlineCode(Number(value).toPrecision(8).replace(/\.?0+$/, '')) : null;
+    const timeframeLine = ['1h', '4h', '1d'].map(tf => {
+      const ta = taTimeframes[tf];
+      return ta && !ta.error ? `${inlineCode(tf)}: ${escapeHtml(String(ta.trend || 'нет данных'))}${ta.ema20 != null && ta.ema50 != null ? ` (EMA20 ${Number(ta.ema20) < Number(ta.ema50) ? 'ниже' : 'выше'} EMA50)` : ''}` : null;
+    }).filter(Boolean).join(' · ');
+    const levels = isDexAnalysis ? dexTechnicalAnalysis?.timeframes?.['1h'] || dexTechnicalAnalysis?.timeframes?.['4h'] : technicalAnalysis;
+    const supportLevel = formatLevel(levels?.support);
+    const resistanceLevel = formatLevel(levels?.resistance);
+    const lsRatio = deriv?.lsRatio != null && Number.isFinite(Number(deriv.lsRatio)) ? inlineCode(Number(deriv.lsRatio).toFixed(2)) : null;
+    const btcLine = btcCorrelation?.pearson != null && Number(btcCorrelation.pearson) >= 0.4
+      ? `• Корреляция с BTC: ${Number(btcCorrelation.pearson).toFixed(2)} — учитывать движение BTC.` : null;
 
-    if (analysisRoute !== 'CEX_ONLY' && tokenData) {
-      console.log('Token Data:', tokenData);
-      const addressShort = shortAddress(tokenData.address);
-      const liquidityStr = tokenData.liquidityUsd ? tokenData.liquidityUsd.toLocaleString('en-US', { maximumFractionDigits: 0 }) : '0';
-      const ageMin = Math.round(tokenData.ageMinutes || 0);
-      const riskLevel = walletData?.riskLevel || 'UNKNOWN';
-      const pattern = extractFeatureValue(walletData?.transferPattern, 'UNKNOWN');
-      const chainStr = String(tokenData.chain || '').toUpperCase();
-
-      report = `<b>🤖 Анализ актива:</b> ${escapeHtml(tokenData.symbol)} / ${addressShort}\n`;
-      report += `<i>Пользовательское описание: ${escapeHtml(description)}</i>\n\n`;
-      report += `<b>📊 On-chain метрики (${chainStr}):</b>\n`;
-      report += `💧 <b>Ликвидность:</b> $${liquidityStr}\n`;
-      report += `⏳ <b>Возраст пула:</b> ${ageMin} мин\n`;
-      report += `⚠️ <b>Риск-профиль:</b> ${riskLevel} (LOW/MEDIUM/HIGH)\n`;
-      report += `🔄 <b>Паттерн:</b> ${pattern}\n\n`;
-      if (dexTaReport) {
-        report += `${escapeHtml(dexTaReport)}`;
-      }
-      report += `<b>🐋 Топ-5 недавних транзакций:</b>\n${top5List}\n\n`;
-      report += `<b>🧠 Вердикт ИИ: ${aiStatusEmoji} ${aiStatusText}</b>\n`;
-      report += `<blockquote expandable>${fullAiVerdictText}</blockquote>`;
-    } else {
-      report = `<b>🤖 Анализ актива (CEX):</b> ${resolvedTicker.toUpperCase()}\n`;
-      report += `<i>Пользовательское описание: ${escapeHtml(description)}</i>\n\n`;
-      if (currentPrice) {
-        report += `<b>📊 Рыночные данные (Bybit):</b>\n`;
-        report += `💵 <b>Цена:</b> ${currentPrice}\n`;
-        report += `📈 <b>Изм. 24ч:</b> ${change24h.toFixed(2)}%\n`;
-        if (rsi14) report += `📉 <b>RSI(14):</b> ${rsi14.toFixed(1)}\n`;
-        if (volumeSpike) report += `🔊 <b>Volume Spike:</b> ${volumeSpike.toFixed(2)}x\n`;
-        if (deriv.fundingRate != null) report += `🪙 <b>Фандинг:</b> ${deriv.fundingRate.toFixed(4)}%\n`;
-        if (deriv.oiChangePct != null) report += `📊 <b>OI Изм.:</b> ${deriv.oiChangePct.toFixed(2)}%\n`;
-        report += `\n`;
-      }
-      report += `<b>🧠 Вердикт ИИ: ${aiStatusEmoji} ${aiStatusText}</b>\n`;
-      report += `<blockquote expandable>${fullAiVerdictText}</blockquote>`;
+    let report = `📌 <b>Анализ актива: ${assetName} (${exchangeName})</b>\n<b>Вердикт:</b> ${verdictEmoji} ${verdictLabel}\n\n`;
+    if (aiResponse.reason) report += `• ${escapeHtml(aiResponse.reason)}\n\n`;
+    report += `&gt; <b>Рынок:</b> ${marketPrice} (${inlineCode(marketChange)})\n`;
+    report += `&gt; <b>RSI(14):</b> ${inlineCode(marketRsi)} | <b>Vol Spike:</b> ${inlineCode(marketVolume)}\n`;
+    report += `&gt; <b>OI Изм.:</b> ${inlineCode(marketOi)} | <b>Фандинг:</b> ${inlineCode(marketFunding)}\n\n`;
+    report += `📉 <b>Тренд и структура</b>\n`;
+    const trendItems = Array.isArray(aiResponse.trendStructure) ? aiResponse.trendStructure : [];
+    report += trendItems.length
+      ? `${trendItems.map(item => `• ${escapeHtml(item)}`).join('\n')}\n`
+      : timeframeLine ? `• ${timeframeLine}\n` : '• Данных по таймфреймам недостаточно.\n';
+    if (btcLine) report += `${btcLine}\n`;
+    if (isDexAnalysis && walletData?.riskLevel && walletData.riskLevel !== 'UNKNOWN') {
+      report += `• On-chain риск: ${escapeHtml(walletData.riskLevel)}.\n`;
+    }
+    report += `\n⚠️ <b>Сентимент и риски</b>\n`;
+    const sentimentNotes = [];
+    if (lsRatio) sentimentNotes.push(`L/S ${lsRatio}`);
+    if (Number.isFinite(Number(deriv?.fundingRate)) && Math.abs(Number(deriv.fundingRate)) >= 0.01) sentimentNotes.push(`фандинг ${inlineCode(`${Number(deriv.fundingRate).toFixed(4)}%`)}`);
+    const aiSentimentRisks = Array.isArray(aiResponse.sentimentRisks) ? aiResponse.sentimentRisks : [];
+    if (aiSentimentRisks.length) report += `${aiSentimentRisks.map(item => `• ${escapeHtml(item)}`).join('\n')}\n`;
+    else if (sentimentNotes.length) report += `• ${sentimentNotes.join(' | ')}. Оценивайте риск перекоса и сквиза вместе с направлением цены.\n`;
+    else report += '• Выраженный перекос по доступным данным не подтверждён.\n';
+    report += `\n🎯 <b>Ключевые уровни</b>\n`;
+    const aiLevels = aiResponse.keyLevels || {};
+    const supports = Array.isArray(aiLevels.support) ? aiLevels.support : [];
+    const resistances = Array.isArray(aiLevels.resistance) ? aiLevels.resistance : [];
+    const criticals = Array.isArray(aiLevels.critical) ? aiLevels.critical : [];
+    if (supports.length) report += `• <b>Поддержка:</b> ${supports.map(inlineCode).join(', ')}\n`;
+    else if (supportLevel) report += `• <b>Поддержка:</b> ${supportLevel}\n`;
+    if (resistances.length) report += `• <b>Сопротивление:</b> ${resistances.map(inlineCode).join(', ')}\n`;
+    else if (resistanceLevel) report += `• <b>Сопротивление:</b> ${resistanceLevel}\n`;
+    if (criticals.length) report += `${criticals.map(item => `• <b>Критическая зона:</b> ${escapeHtml(item)}`).join('\n')}\n`;
+    if (!supports.length && !resistances.length && !supportLevel && !resistanceLevel && !criticals.length) report += '• Надёжные уровни не рассчитаны.\n';
+    const plan = aiResponse.actionPlan || {};
+    report += `\n📋 <b>План действий</b>\n&gt; • <b>Лонг:</b> ${escapeHtml(plan.long || (resistanceLevel ? `вход только после подтверждения выше ${resistanceLevel}` : 'нет подтвержденного условия входа'))}\n&gt; • <b>Шорт:</b> ${escapeHtml(plan.short || (supportLevel ? `вход после закрепления ниже ${supportLevel}` : 'нет подтвержденного условия входа'))}`;
+    if (Array.isArray(aiResponse.dataLimitations) && aiResponse.dataLimitations.length) {
+      report += `\n\nℹ️ <b>Ограничения данных</b>\n${aiResponse.dataLimitations.map(item => `• ${escapeHtml(item)}`).join('\n')}`;
+    }
+    if (signalNewsVerdict) {
+      report += `\n\n📰 <b>Новости (4ч):</b> ${escapeHtml(signalNewsVerdict.mainVerdict)}`;
     }
 
     await ctx.api.deleteMessage(loading.chat.id, loading.message_id).catch(() => {});

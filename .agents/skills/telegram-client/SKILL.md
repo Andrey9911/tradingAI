@@ -1,5 +1,5 @@
 ---
-name: Telegram Client Management
+name: telegram-client
 description: Guidelines on how to correctly use TelegramClientManager in the project to interact with Telegram MTProto.
 ---
 

@@ -8,6 +8,7 @@ import {autopostingComposer} from './composers/autoposting.mjs'
 import { TelegramSessionService } from './services/telegramSessionService.mjs';
 import { loadUserSettings } from './db/userSettingsService.mjs';
 import { tradeBehaviorAnalysisComposer } from './composers/tradeBehaviorAnalysis.mjs';
+import { macroSessionManager } from './services/macroSessionManager.mjs';
 
 // import {aiSignalComposer} from './composers/aiSignalComposer.mjs'
 
@@ -18,6 +19,9 @@ import {web3DiscoveryComposer} from './composers/web3Discovery.mjs'
 
 export function createBot(token) {
   const bot = new Bot(token);
+
+  // Warm the macro calendar once; errors stay available in the journal and never block bot startup.
+  void macroSessionManager.initialize().catch(() => {});
 
   // 1. Проверка на владельца (Middleware)
   bot.use(async (ctx, next) => {

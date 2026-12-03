@@ -3,7 +3,8 @@ import path from 'node:path';
 import { TelegramClient } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
 
-const SESSION_FILE = path.join(process.cwd(), 'session.txt');
+const SESSION_FILE = process.env.TELEGRAM_MTPROTO_SESSION_FILE
+  || path.join(process.env.DATA_DIR || process.cwd(), 'session.txt');
 const DEFAULT_CONNECT_DELAY_MS = 1500;
 
 function sleep(ms) {
@@ -23,13 +24,29 @@ function readApiConfig() {
 }
 
 async function safeDisconnect(client) {
+  if (!client) return;
   try {
     await client.disconnect();
   } catch {}
 }
 
+function isFloodWaitError(error) {
+  return Number.isFinite(Number(error?.seconds))
+    && (/FLOOD/i.test(String(error?.errorMessage || error?.message || ''))
+      || error?.name === 'FloodWaitError');
+}
+
+function isConnectionError(error) {
+  return /disconnect|connection|socket|timeout|ECONNRESET|EPIPE/i.test(
+    String(error?.code || error?.message || ''),
+  );
+}
+
 export class TelegramClientManager {
   static lastConnectAt = 0;
+  static persistentClient = null;
+  static persistentInitPromise = null;
+  static persistentQueue = Promise.resolve();
 
   static sessionFilePath() {
     return SESSION_FILE;
@@ -55,6 +72,7 @@ export class TelegramClientManager {
     const text = String(sessionString || '').trim();
     if (!text) throw new Error('Cannot save empty MTProto session.');
     await writeFile(SESSION_FILE, `${text}\n`, 'utf8');
+    await TelegramClientManager.shutdownPersistent();
   }
 
   static async waitBeforeConnect() {
@@ -77,6 +95,7 @@ export class TelegramClientManager {
   }
 
   static async runWithSession(sessionString, actionCallback, { apiId, apiHash } = readApiConfig()) {
+    if (typeof actionCallback !== 'function') throw new TypeError('actionCallback must be a function');
     await TelegramClientManager.waitBeforeConnect();
     const client = new TelegramClient(
       new StringSession(sessionString || ''),
@@ -86,9 +105,103 @@ export class TelegramClientManager {
     );
     try {
       await client.connect();
-      return await actionCallback(client);
+      return await actionCallback(client, { apiId, apiHash });
     } finally {
       await safeDisconnect(client);
     }
+  }
+
+  static isPersistentConnected() {
+    return Boolean(TelegramClientManager.persistentClient?.connected);
+  }
+
+  static async ensurePersistentClient() {
+    if (TelegramClientManager.isPersistentConnected()) {
+      return TelegramClientManager.persistentClient;
+    }
+    if (TelegramClientManager.persistentInitPromise) {
+      return TelegramClientManager.persistentInitPromise;
+    }
+
+    TelegramClientManager.persistentInitPromise = (async () => {
+      await safeDisconnect(TelegramClientManager.persistentClient);
+      TelegramClientManager.persistentClient = null;
+
+      const { apiId, apiHash } = readApiConfig();
+      const session = await TelegramClientManager.readSessionString();
+      await TelegramClientManager.waitBeforeConnect();
+      const client = new TelegramClient(
+        new StringSession(session),
+        apiId,
+        apiHash,
+        { connectionRetries: 5 },
+      );
+      await client.connect();
+      if (!(await client.checkAuthorization())) {
+        await safeDisconnect(client);
+        throw new Error('Telegram MTProto session is not authorized.');
+      }
+      TelegramClientManager.persistentClient = client;
+      return client;
+    })().finally(() => {
+      TelegramClientManager.persistentInitPromise = null;
+    });
+
+    return TelegramClientManager.persistentInitPromise;
+  }
+
+  /** Warms the shared MTProto connection without exposing the client instance. */
+  static async initializePersistent() {
+    if (!(await TelegramClientManager.hasSessionFile())) return false;
+    await TelegramClientManager.ensurePersistentClient();
+    return true;
+  }
+
+  /**
+   * Runs one serialized action on the shared MTProto connection.
+   * The client is valid only inside actionCallback, matching the runAction contract.
+   */
+  static async runPersistentAction(actionCallback, { retryFloodWait = true } = {}) {
+    if (typeof actionCallback !== 'function') throw new TypeError('actionCallback must be a function');
+
+    const execute = async () => {
+      const client = await TelegramClientManager.ensurePersistentClient();
+      try {
+        return await actionCallback(client);
+      } catch (error) {
+        if (isFloodWaitError(error)) {
+          const seconds = Math.max(0, Number(error.seconds));
+          const configuredMax = Number(process.env.TELEGRAM_MTPROTO_FLOOD_WAIT_MAX_SECONDS || 60);
+          const maxSeconds = Number.isFinite(configuredMax) ? Math.max(0, configuredMax) : 60;
+          console.warn(`Telegram MTProto FloodWait: ${seconds}s`);
+          if (retryFloodWait && seconds <= maxSeconds) {
+            await sleep((seconds + 1) * 1000);
+            return actionCallback(client);
+          }
+        }
+        if (isConnectionError(error) || !client.connected) {
+          await safeDisconnect(client);
+          if (TelegramClientManager.persistentClient === client) {
+            TelegramClientManager.persistentClient = null;
+          }
+        }
+        throw error;
+      }
+    };
+
+    const operation = TelegramClientManager.persistentQueue.then(execute, execute);
+    TelegramClientManager.persistentQueue = operation.catch(() => {});
+    return operation;
+  }
+
+  static async shutdownPersistent() {
+    let client = TelegramClientManager.persistentClient;
+    if (!client && TelegramClientManager.persistentInitPromise) {
+      try {
+        client = await TelegramClientManager.persistentInitPromise;
+      } catch {}
+    }
+    TelegramClientManager.persistentClient = null;
+    await safeDisconnect(client);
   }
 }

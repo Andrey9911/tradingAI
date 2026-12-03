@@ -8,7 +8,7 @@ import { TelegramClientManager } from './TelegramClientManager.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const ROOT_DIR = path.resolve(path.dirname(__filename), '..', '..');
-const DEFAULT_SESSION_FILE = path.join(ROOT_DIR, 'data', 'telegram-mtproto-session.enc.json');
+const DEFAULT_SESSION_FILE = path.join(process.env.DATA_DIR || path.join(ROOT_DIR, 'data'), 'telegram-mtproto-session.enc.json');
 const TARGET_CHANNELS = ['aimodelingagency', 'mypublicgroupai'];
 
 function normalizeId(value) {

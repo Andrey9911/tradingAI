@@ -1,6 +1,36 @@
 import { RestClientV5 } from 'bybit-api';
 import ccxt from 'ccxt';
 
+/** Normalizes Bybit market aliases into CCXT unified perpetual symbols. */
+export function normalizeCcxtSwapSymbol(symbol = 'BTCUSDT') {
+  const value = String(symbol || '').trim().toUpperCase();
+  if (!value) return 'BTC/USDT:USDT';
+  if (value.includes('/')) return value.includes(':') ? value : `${value}:USDT`;
+  if (value.endsWith('USDT')) return `${value.slice(0, -4)}/USDT:USDT`;
+  return value;
+}
+
+/** Converts raw CCXT OHLCV rows into the service candle contract. */
+export function normalizeCcxtCandles(rows = []) {
+  return rows
+    .map(([timestamp, open, high, low, close, volume]) => ({
+      timestamp: Number(timestamp),
+      isoDate: new Date(Number(timestamp)).toISOString(),
+      open: Number(open),
+      high: Number(high),
+      low: Number(low),
+      close: Number(close),
+      volume: Number(volume),
+    }))
+    .filter(candle => Number.isFinite(candle.timestamp)
+      && Number.isFinite(candle.open)
+      && Number.isFinite(candle.high)
+      && Number.isFinite(candle.low)
+      && Number.isFinite(candle.close)
+      && Number.isFinite(candle.volume))
+    .sort((left, right) => left.timestamp - right.timestamp);
+}
+
 export class BybitService {
   constructor(apiKey, apiSecret, testnet = false) {
     this.client = new RestClientV5({
@@ -11,6 +41,42 @@ export class BybitService {
       enable_time_sync: true,       // автосинхронизация времени
       sync_interval_ms: 60000,      // синхронизация каждые 60 секунд
     });
+    this.marketDataExchange = new ccxt.bybit({
+      enableRateLimit: true,
+      options: { defaultType: 'swap' },
+    });
+  }
+
+  /** Returns a normalized public ticker from the Bybit perpetual market. */
+  async getCurrentMarketData(symbol = 'BTCUSDT') {
+    const ccxtSymbol = normalizeCcxtSwapSymbol(symbol);
+    const ticker = await this.marketDataExchange.fetchTicker(ccxtSymbol);
+    return {
+      symbol: ccxtSymbol,
+      timestamp: ticker.timestamp ?? Date.now(),
+      last: ticker.last ?? null,
+      bid: ticker.bid ?? null,
+      ask: ticker.ask ?? null,
+      volume24h: ticker.baseVolume ?? ticker.quoteVolume ?? null,
+      change24hPct: ticker.percentage ?? null,
+    };
+  }
+
+  /** Returns normalized historical public OHLCV candles for an explicit period. */
+  async getHistoricalCandles(symbol = 'BTCUSDT', timeframe = '15m', period = {}) {
+    const { startTime, endTime, limit } = period;
+    const resolvedLimit = Number.isFinite(Number(limit))
+      ? Math.max(1, Math.min(Math.floor(Number(limit)), 1000))
+      : undefined;
+    const since = Number.isFinite(Number(startTime)) ? Number(startTime) : undefined;
+    const rows = await this.marketDataExchange.fetchOHLCV(
+      normalizeCcxtSwapSymbol(symbol),
+      timeframe,
+      since,
+      resolvedLimit,
+    );
+    const end = Number.isFinite(Number(endTime)) ? Number(endTime) : null;
+    return normalizeCcxtCandles(rows).filter(candle => end == null || candle.timestamp <= end);
   }
 
   /**

@@ -4,6 +4,13 @@ import { createBot } from './src/bot.mjs';
 import { createTelegramAuthMiniAppRouter } from './src/composers/telegramAuthMiniApp.mjs';
 import { createExtensionApiRouter } from './src/composers/extensionApi.mjs';
 import { startResearchWorker } from './src/services/researchPipelineService.mjs';
+import { TelegramClientManager } from './src/services/TelegramClientManager.mjs';
+import {
+  startTelegramSignalWorker,
+  stopTelegramSignalWorker,
+} from './src/services/telegramSignalIngestionService.mjs';
+import { listWatchedChannels } from './src/services/watchedChannelService.mjs';
+import { setResearchTelegramChannels } from './src/services/telegramScraperService.mjs';
 import dotenv from 'dotenv';
 
 // Получаем переменные окружения
@@ -19,6 +26,16 @@ if (!TOKEN) {
 
 // Создаем бота и приложение
 const bot = createBot(TOKEN);
+try {
+  const connected = await TelegramClientManager.initializePersistent();
+  console.log(connected
+    ? 'Telegram MTProto persistent client connected.'
+    : 'Telegram MTProto session is not configured; background channel parsing is idle.');
+} catch (error) {
+  console.error('Telegram MTProto warm-up failed:', error.message);
+}
+setResearchTelegramChannels(await listWatchedChannels());
+startTelegramSignalWorker();
 // const app = express();
 // startResearchWorker({
 //   onStatusUpdate: async (line) => console.log(line),
@@ -62,4 +79,13 @@ const bot = createBot(TOKEN);
       console.log(`Бот @${botInfo.username} успешно запущен!`);
     }
   });
+
+const shutdown = async signal => {
+  console.log(`${signal}: stopping Telegram workers...`);
+  stopTelegramSignalWorker();
+  await TelegramClientManager.shutdownPersistent();
+  bot.stop();
+};
+process.once('SIGINT', () => void shutdown('SIGINT'));
+process.once('SIGTERM', () => void shutdown('SIGTERM'));
 // }

@@ -5,11 +5,114 @@ import { supabase } from '../db/supabaseClient.mjs';
 
 let researchWorkerTimer = null;
 
-const EXTENDED_TRIGGERS = [
-  "поддержка", "сопротивление", "tvl", "листинг", "объем", "ath","отскок","проторговка","откуп", 
-  "пробой", "график", "лонг", "шорт", "long", "short", "buy", "sell",
-  "анализ", "разлок", "pump", "dump", "кит", "ликвидность"
-];
+
+export const EXTENDED_TRIGGERS = [
+  // CRYPTO & BLOCKCHAIN
+  "crypto", "cryptocurrency", "bitcoin", "btc", "ethereum", "eth",
+  "altcoin", "altcoins", "defi", "web3", "blockchain",
+  "stablecoin", "stablecoins", "USDT", "USDC", "XRP",
+  "solana", "SOL", "BNB", "token", "tokens",
+  "crypto market", "crypto industry", "crypto adoption",
+  "crypto regulation", "crypto exchange", "crypto ETF",
+  "bitcoin ETF", "spot ETF", "ETF approval",
+  "SEC", "CFTC", "regulatory", "regulation",
+  "crypto bill", "digital assets", "digital dollar",
+  "CBDC", "tokenization", "institutional adoption",
+  "institutional investors", "crypto reserve",
+  "strategic bitcoin reserve", "bitcoin reserve",
+  "mining", "halving", "hashrate", "on-chain",
+
+  // CRYPTO MARKET MOVEMENTS
+  "liquidated", "liquidation", "liquidations",
+  "liquidated positions", "short squeeze", "long squeeze",
+  "market crash", "market rally", "sell-off", "selloff",
+  "bullish", "bearish", "bull market", "bear market",
+  "all-time high", "all time high", "ATH", "new high",
+  "price surge", "price drop", "price action",
+  "market cap", "trading volume", "open interest",
+  "funding rate", "whale", "whales", "whale alert",
+  "inflows", "outflows", "exchange inflows",
+  "exchange outflows", "accumulation", "distribution",
+  "pump", "dump", "breakout", "breakdown",
+
+  // MACROECONOMICS & FED
+  "Federal Reserve", "Fed", "FOMC", "Jerome Powell",
+  "interest rates", "rate cut", "rate cuts",
+  "rate hike", "rate hikes", "monetary policy",
+  "inflation", "CPI", "PCE", "PPI",
+  "GDP", "recession", "economic growth",
+  "economic slowdown", "unemployment", "jobs report",
+  "nonfarm payrolls", "NFP", "labor market",
+  "Treasury", "US Treasury", "Treasury yields",
+  "bond yields", "10-year yield", "2-year yield",
+  "yield curve", "quantitative easing",
+  "quantitative tightening", "QE", "QT",
+  "liquidity", "global liquidity", "debt ceiling",
+  "national debt", "fiscal policy", "budget deficit",
+  "government spending", "dollar index", "DXY",
+  "US dollar", "USD", "gold prices", "gold",
+  "oil prices", "crude oil", "WTI", "Brent",
+
+  // STOCK MARKET & FINANCE
+  "stock", "stocks", "stock market", "equities",
+  "Wall Street", "Nasdaq", "S&P 500", "Dow Jones",
+  "Russell 2000", "NYSE", "futures", "pre-market",
+  "premarket", "after-hours", "earnings",
+  "earnings report", "quarterly results",
+  "revenue", "profit", "corporate earnings",
+  "Nvidia", "NVDA", "Apple", "Microsoft",
+  "Google", "Amazon", "Meta", "Tesla",
+  "AI stocks", "tech stocks", "bank stocks",
+  "hedge funds", "institutional money",
+  "capital flows", "risk assets", "safe haven",
+
+  // POLITICS & US GOVERNMENT
+  "President Trump", "Donald Trump", "Trump says",
+  "Trump announced", "Trump administration",
+  "White House", "US President", "United States",
+  "Congress", "US Congress", "Senate",
+  "House of Representatives", "lawmakers",
+  "Democrats", "Republicans", "GOP",
+  "bipartisan", "legislation", "bill passed",
+  "bill introduced", "crypto legislation",
+  "crypto bill", "SEC chairman",
+  "government shutdown", "executive order",
+  "sanctions", "tariffs", "trade war",
+  "trade deal", "tax policy", "regulatory clarity",
+  "Congressional hearing", "hearing",
+  "testimony", "committee", "White House official",
+  "Treasury Secretary", "Scott Bessent",
+  "financial regulation", "crypto-friendly",
+
+  // GLOBAL ECONOMY & GEOPOLITICS
+  "geopolitical", "geopolitics", "global economy",
+  "global markets", "world economy",
+  "central bank", "central banks",
+  "ECB", "European Central Bank", "Bank of Japan",
+  "BOJ", "Bank of England", "BOE",
+  "China economy", "Chinese economy",
+  "China", "Japan", "Europe", "European Union",
+  "EU", "Germany", "Russia", "Ukraine",
+  "Middle East", "Israel", "Iran",
+  "war", "ceasefire", "military conflict",
+  "invasion", "escalation", "peace deal",
+  "NATO", "BRICS", "OPEC", "OPEC+",
+  "oil supply", "energy crisis", "energy prices",
+  "global trade", "supply chain", "trade restrictions",
+  "export controls", "import tariffs",
+
+  // AI & TECHNOLOGY
+  "AI", "artificial intelligence", "OpenAI",
+  "ChatGPT", "machine learning", "AGI",
+  "AI model", "AI agents", "semiconductors",
+  "chipmakers", "chip shortage", "data centers",
+  "GPU", "Nvidia", "technology sector",
+  "tech industry", "automation",
+
+  // NEWS & BREAKING EVENTS
+  "breaking", "breaking news", "JUST IN",
+  "developing"
+]
 
 function hasTokenMention(text) {
   const regex = /\$[A-Za-z0-9]{2,12}\b|0x[a-fA-F0-9]{32,}|[1-9A-HJ-NP-Za-km-z]{32,44}/;
@@ -106,9 +209,12 @@ export class ResearchPipelineService {
 
     // Если список каналов не передан явно (например, фоновый воркер), 
     // берем актуальный список из кэша БД
+    const configuredChannels = parseResearchChannels();
     const channels = Array.isArray(channelsList) && channelsList.length > 0
       ? channelsList.filter(Boolean)
-      : currentCache.map(c => c.channel_name).filter(Boolean);
+      : configuredChannels.length > 0
+        ? configuredChannels
+        : currentCache.map(c => c.channel_name).filter(Boolean);
 
     this.cache.setStatus({
       running: true,
