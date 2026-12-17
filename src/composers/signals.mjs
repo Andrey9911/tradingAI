@@ -893,6 +893,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
         sniperBehavior: walletData.sniperBehavior,
         transferPattern: walletData.transferPattern,
         holderDistribution: walletData.holderDistribution,
+        holderCoverage: walletData.holderCoverage,
         walletAgeDays: walletData.walletAgeDays,
         firstFundingSource: walletData.firstFundingSource,
         connectedWallets: walletData.connectedWallets,

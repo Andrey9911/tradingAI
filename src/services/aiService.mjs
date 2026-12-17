@@ -70,6 +70,78 @@ const aiResponseSchema = z.object({
   ),
 });
 
+function shortText(value, limit) {
+  return typeof value === 'string' ? value.slice(0, limit) : undefined;
+}
+
+function evidenceForPrompt(event) {
+  if (!event || !['native_transfer', 'token_transfer', 'indexed_swap', 'account_activity',
+      'shared_source', 'time_coincidence'].includes(event.kind)) return null;
+  const ids = (Array.isArray(event.txIds) ? event.txIds : [event.txId])
+    .filter(id => typeof id === 'string' && id.trim()).slice(0, 2)
+    .map(id => id.slice(0, 128));
+  if (!ids.length || !Number.isFinite(event.atSec) || event.atSec <= 0) return null;
+  return {
+    kind: event.kind, txIds: ids, atSec: event.atSec,
+    provider: shortText(event.provider, 32), actor: shortText(event.actor, 64),
+    actorRole: shortText(event.actorRole, 32),
+    from: shortText(event.from, 64), to: shortText(event.to, 64),
+    side: ['buy', 'sell'].includes(event.side) ? event.side : undefined,
+    ...(event.inferenceOnly === true ? { inferenceOnly: true } : {}),
+  };
+}
+
+function onchainPromptSummary(walletIntel, trades) {
+  const graph = walletIntel.knowledgeGraph;
+  const edges = Array.isArray(graph?.edges) ? graph.edges : [];
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const samples = [];
+  const counts = {};
+  const seen = new Set();
+  const record = (event, source, target) => {
+    const compact = evidenceForPrompt(event);
+    if (!compact) return;
+    const key = JSON.stringify([compact.kind, compact.txIds, compact.actor ?? source ?? compact.from,
+      target ?? compact.to, compact.side]);
+    if (seen.has(key)) return;
+    seen.add(key);
+    counts[compact.kind] = (counts[compact.kind] ?? 0) + 1;
+    // Keep some space for each evidence category, not just for the busiest category.
+    if (counts[compact.kind] <= 2) {
+      samples.push({ ...compact, source: shortText(source, 64), target: shortText(target, 64) });
+    }
+  };
+  for (const edge of edges) record(edge.evidence, edge.source, edge.target);
+  for (const node of nodes) {
+    record(node.activityEvidence, undefined, node.address);
+    record(node.swapEvidence, node.address);
+  }
+  for (const trade of Array.isArray(trades) ? trades : []) record(trade.evidence, trade.evidence?.actor);
+
+  const distribution = walletIntel.holderDistribution;
+  const featureInput = Array.isArray(walletIntel.features) ? walletIntel.features : [];
+  const features = featureInput.slice(0, 8).map(feature => ({
+    name: shortText(feature?.name, 48),
+    value: shortText(feature?.value, 48),
+    reason: shortText(feature?.reason, 160),
+  }));
+  return {
+    riskLevel: walletIntel.riskLevel ?? 'UNKNOWN',
+    features,
+    holderCoverage: walletIntel.holderCoverage,
+    holderDistribution: distribution ? {
+      topHolderPct: distribution.topHolderPct,
+      top5Pct: distribution.top5Pct,
+      analyzedWallets: distribution.analyzedWallets,
+    } : undefined,
+    sourceDevLabel: shortText(walletIntel.devWallet, 64),
+    walletAgeDays: Number.isFinite(walletIntel.walletAgeDays) ? walletIntel.walletAgeDays : undefined,
+    previousRugpulls: Number.isFinite(walletIntel.previousRugpulls) ? walletIntel.previousRugpulls : undefined,
+    summary: shortText(walletIntel.summary, 240),
+    evidence: { inspectedNodes: nodes.length, counts, samples },
+  };
+}
+
 const discoveredAnalysisSchema = z.object({
   verdict: z.enum(['ПОКУПАТЬ', 'ПРОДАВАТЬ', 'ЖДАТЬ', 'ИЗБЕГАТЬ']),
   riskLevel: z.enum(['LOW', 'MEDIUM', 'HIGH']),
@@ -409,48 +481,22 @@ ${rawText.slice(0, 12000)}
     // Проверяем тип входных данных (Signal Analysis или Web3 Discovery)
     const isSignalAnalysis = Boolean(input && (input.ticker || input.description || input.market || input.technical_analysis));
 
-    let riskLevel = 'UNKNOWN';
-    let features = [];
-    let onchainBlock = 'нет on-chain данных (неподдерживаемая сеть или CEX актив)';
-
-    if (isSignalAnalysis) {
-      if (input.onchain) {
-        riskLevel = input.onchain.riskLevel || 'UNKNOWN';
-        features = input.onchain.features || [];
-        onchainBlock = JSON.stringify({
-          riskLevel,
-          features,
-          ...(input.onchain.fundingCluster ? { fundingCluster: input.onchain.fundingCluster } : {}),
-          ...(input.onchain.sniperBehavior ? { sniperBehavior: input.onchain.sniperBehavior } : {}),
-          ...(input.onchain.transferPattern ? { transferPattern: input.onchain.transferPattern } : {}),
-          ...(input.onchain.holderDistribution ? { holderDistribution: input.onchain.holderDistribution } : {}),
-          ...(input.onchain.knowledgeGraph ? { knowledgeGraph: input.onchain.knowledgeGraph } : {}),
-          ...(input.onchain.devWallet ? { devWallet: input.onchain.devWallet } : {}),
-          ...(input.onchain.walletAgeDays != null ? { walletAgeDays: input.onchain.walletAgeDays } : {}),
-          ...(input.onchain.firstFundingSource ? { firstFundingSource: input.onchain.firstFundingSource } : {}),
-          ...(input.onchain.connectedWallets != null ? { connectedWallets: input.onchain.connectedWallets } : {}),
-          ...(input.onchain.previousTokens != null ? { previousTokens: input.onchain.previousTokens } : {}),
-          ...(input.onchain.previousRugpulls != null ? { previousRugpulls: input.onchain.previousRugpulls } : {}),
-          ...(input.onchain.realizedProfit ? { realizedProfit: input.onchain.realizedProfit } : {}),
-          ...(input.onchain.summary ? { summary: input.onchain.summary } : {}),
-          ...(input.onchain.token ? { token: input.onchain.token } : {}),
-          ...(input.onchain.topRecentTrades ? { topRecentTrades: input.onchain.topRecentTrades } : {}),
-        }, null, 2);
-      }
-    } else {
-      const wi = input?.walletIntel || {};
-      riskLevel = wi.riskLevel || 'UNKNOWN';
-      features = wi.features || [];
-      if (input?.walletIntel && (features.length > 0 || riskLevel !== 'UNKNOWN')) {
-        onchainBlock = JSON.stringify({
-          riskLevel,
-          features,
-          ...(wi.fundingCluster ? { fundingCluster: wi.fundingCluster } : {}),
-          ...(wi.sniperBehavior ? { sniperBehavior: wi.sniperBehavior } : {}),
-          ...(wi.transferPattern ? { transferPattern: wi.transferPattern } : {}),
-        }, null, 2);
-      }
+    const holderCoverage = (isSignalAnalysis ? input.onchain : input.walletIntel)?.holderCoverage;
+    if (holderCoverage && holderCoverage.status !== 'SAMPLED') {
+      const reason = 'Недостаточно on-chain данных о кошельках Solana; риск не оценён.';
+      return {
+        ...createFallbackAnalysis('UNKNOWN', reason),
+        riskLevel: 'UNKNOWN',
+        dataLimitations: [reason],
+      };
     }
+
+    const walletIntel = isSignalAnalysis ? input.onchain : input.walletIntel;
+    const observedTrades = isSignalAnalysis ? walletIntel?.topRecentTrades : input.topTrades;
+    const riskLevel = walletIntel?.riskLevel ?? 'UNKNOWN';
+    const onchainBlock = walletIntel
+      ? JSON.stringify(onchainPromptSummary(walletIntel, observedTrades))
+      : 'нет on-chain данных (неподдерживаемая сеть или CEX актив)';
 
     const newsSentiment = input?.news || input?.newsSentiment || null;
     const newsBlock = newsSentiment
@@ -484,6 +530,7 @@ ${rawText.slice(0, 12000)}
 Рынок: ${JSON.stringify(input.market || {}, null, 2)}
 Технический анализ: ${JSON.stringify(input.technical_analysis || {}, null, 2)}
 Ликвидность стакана CEX: ${JSON.stringify(input.liquidityClusters || {}, null, 2)}
+DEX TA: ${JSON.stringify(input.dex_technical_analysis || {}, null, 2)}
 Деривативы (Funding/OI/LS): ${JSON.stringify(input.derivatives || {}, null, 2)}
 Новости: ${JSON.stringify(input.news || {}, null, 2)}
 
@@ -497,7 +544,7 @@ ${researchText}
 ${newsBlock}
 
 ИНСТРУКЦИЯ ПО АНАЛИЗУ (СТРОГИЙ ПРИОРИТЕТ!):
-1. **ВЫСШИЙ ПРИОРИТЕТ — ПРИЗНАКИ И РИСК**: Первостепенно опирайся на готовые интерпретированные признаки (features) и уровень риска (riskLevel). В массиве features каждая фича (например developer_trust, holder_concentration, funding_cluster_score, sniper_probability, transfer_pattern_score) уже вычислена и содержит точность (confidence) и причину (reason). Верь этим признакам и риску в первую очередь!
+1. Считай риск и признаки эвристиками, не доказательством контроля. indexed_swap — сделка от индексатора, actor — отправитель транзакции, не доказанный покупатель. native_transfer и token_transfer — переводы, не swaps. account_activity — только активность аккаунта. shared_source и time_coincidence — косвенные связи, не координация. Не считай пропуск данных нулём.
 2. **ВТОРОСТЕПЕННЫЙ ПРИОРИТЕТ — СЫРЫЕ ДАННЫЕ**: Сырые рыночные и технические данные (цены, объемы, свечи, RSI, EMA, ордербук) используй ВО ВТОРУЮ ОЧЕРЕДЬ как вспомогательный контекст для определения точек входа/выхода или если riskLevel = UNKNOWN / on-chain признаки отсутствуют.
 3. Оцени соответствие сигнала рыночной обстановке с учетом направления (LONG/SHORT), если оно указано.
 4. Отвечай СТРОГО на русском языке. Вердикт должен быть строго одним из: "ПОКУПАТЬ", "ПРОДАВАТЬ", "ЖДАТЬ", "ИЗБЕГАТЬ".
@@ -528,7 +575,7 @@ ${JSON.stringify({
         pairAddress: input.pairAddress,
         source: input.source,
       }, null, 2)}
-      Технический анализ: ${JSON.stringify(input.technical_analysis || {}, null, 2)}
+      Технический анализ: ${JSON.stringify(input.technicalAnalysis || input.technical_analysis || {}, null, 2)}
 
 Свежий research context из Telegram-каналов:
 ${researchText}
@@ -537,7 +584,7 @@ ${researchText}
 ${newsBlock}
 
 ИНСТРУКЦИЯ ПО АНАЛИЗУ (СТРОГИЙ ПРИОРИТЕТ!):
-1. **ВЫСШИЙ ПРИОРИТЕТ — ПРИЗНАКИ И РИСК**: В первую очередь опирайся на готовые интерпретированные признаки (features) и уровень риска (riskLevel). Каждая фича в массиве features (например developer_trust, holder_concentration, funding_cluster_score, sniper_probability, transfer_pattern_score) уже вычислена и содержит точность (confidence) и причину (reason). Не пересчитывай сырые данные вручную, верь готовым признакам и риску!
+1. Считай риск и признаки эвристиками, не доказательством контроля. indexed_swap — сделка от индексатора, actor — отправитель транзакции, не доказанный покупатель. native_transfer и token_transfer — переводы, не swaps. account_activity — только активность аккаунта. shared_source и time_coincidence — косвенные связи, не координация. Не считай пропуск данных нулём.
 2. **ВТОРОСТЕПЕННЫЙ ПРИОРИТЕТ — СЫРЫЕ ДАННЫЕ**: Сырые метрики токена (ликвидность, объемы, buy/sell pressure, возраст пула) используй ВО ВТОРУЮ ОЧЕРЕДЬ как дополнительный контекст или если riskLevel = UNKNOWN / on-chain признаки отсутствуют.
 3. Research context: учти свежие инсайты из Telegram-каналов.
 4. Отвечай СТРОГО на русском языке. Вердикт должен быть строго одним из: "ПОКУПАТЬ", "ЖДАТЬ", "ИЗБЕГАТЬ".
@@ -880,4 +927,3 @@ ${JSON.stringify(newsArray, null, 2)}
     return parsed;
   }
 }
-
