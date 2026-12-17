@@ -125,8 +125,8 @@ export class GeckoOhlcvService {
    * @param {number} limit 
    * @returns {Promise<Array<[number, number, number, number, number, number]>>} Массив свечей [timestamp, open, high, low, close, volume] (от старых к новым)
    */
-  async fetchOhlcvCandles(network, poolAddress, apiTimeframe, aggregate = 1, limit = 200) {
-    const url = `https://api.geckoterminal.com/api/v2/networks/${network}/pools/${poolAddress}/ohlcv/${apiTimeframe}?aggregate=${aggregate}&limit=${limit}`;
+  async fetchOhlcvCandles(network, poolAddress, apiTimeframe, aggregate = 1, limit = 200, beforeTimestamp = null) {
+    const url = `https://api.geckoterminal.com/api/v2/networks/${network}/pools/${poolAddress}/ohlcv/${apiTimeframe}?aggregate=${aggregate}&limit=${limit}${Number.isFinite(beforeTimestamp) ? `&before_timestamp=${beforeTimestamp}` : ''}`;
     const data = await fetchJson(url, { timeoutMs: this.timeoutMs });
     const rawList = data?.data?.attributes?.ohlcv_list || [];
     

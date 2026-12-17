@@ -1012,6 +1012,8 @@ export async function getLiquidityLine(ticker) {
               clusters.push({
                 price: avgPrice,
                 volumeUsd: currentCluster.volumeUsd,
+                minPrice: currentCluster.minPrice,
+                maxPrice: currentCluster.maxPrice,
                 levels: currentCluster.levels,
                 distancePct: ((avgPrice - currentPrice) / currentPrice) * 100
               });
@@ -1031,6 +1033,8 @@ export async function getLiquidityLine(ticker) {
             clusters.push({
               price: avgPrice,
               volumeUsd: currentCluster.volumeUsd,
+              minPrice: currentCluster.minPrice,
+              maxPrice: currentCluster.maxPrice,
               levels: currentCluster.levels,
               distancePct: ((avgPrice - currentPrice) / currentPrice) * 100
             });
@@ -1045,6 +1049,8 @@ export async function getLiquidityLine(ticker) {
         clusters.push({
           price: avgPrice,
           volumeUsd: currentCluster.volumeUsd,
+          minPrice: currentCluster.minPrice,
+          maxPrice: currentCluster.maxPrice,
           levels: currentCluster.levels,
           distancePct: ((avgPrice - currentPrice) / currentPrice) * 100
         });
@@ -1068,6 +1074,7 @@ export async function getLiquidityLine(ticker) {
 
     return {
       symbol: symbol,
+      capturedAt: orderbook.timestamp || Date.now(),
       currentPrice: currentPrice,
       bidClusters: bidClusters,
       askClusters: askClusters,

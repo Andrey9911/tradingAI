@@ -2,7 +2,8 @@ import { AuthService } from '../services/authService.mjs';
 import { BybitService, getLiquidityLine } from '../services/bybitService.mjs';
 import { AIService } from '../services/aiService.mjs';
 import { TelegramScraperService } from '../services/telegramScraperService.mjs';
-import { InlineKeyboard } from 'grammy';
+import { InlineKeyboard, InputFile } from 'grammy';
+import { signalChartTime, loadSignalChartData, renderSignalChartPng } from '../services/signalChartService.mjs';
 import { getNewsSentiment } from '../services/searchNews/searchNews.mjs';
 import { TokenDiscoveryService } from '../services/tokenDiscoveryService.mjs';
 import { WalletIntelService } from '../services/walletIntelService.mjs';
@@ -716,6 +717,7 @@ function extractFeatureValue(val, fallback = 'UNKNOWN') {
 }
 
 export async function runUserSignalAnalysis(ctx, ticker, description, direction = null, type_coin) {
+  const postedAt = signalChartTime(ctx);
   let keys;
   try {
     keys = await new AuthService().getUserKeys(ctx.from.id);
@@ -1058,7 +1060,20 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     }
 
     await ctx.api.deleteMessage(loading.chat.id, loading.message_id).catch(() => {});
-    await ctx.reply(report, { parse_mode: 'HTML' });
+    const reportMessage = await ctx.reply(report, { parse_mode: 'HTML' });
+    try {
+      const chartData = await loadSignalChartData({
+        bybit, symbol, description, postedAt, liquidity: liquidityClusters, token: tokenData, gecko: geckoOhlcv,
+      });
+      const png = await renderSignalChartPng(chartData);
+      await ctx.api.sendPhoto(ctx.chat.id, new InputFile(png, 'signal-chart.png'), {
+        caption: `${symbol} · ${chartData.timeframe} · График сигнала`,
+        ...(reportMessage?.message_id ? { reply_parameters: { message_id: reportMessage.message_id } } : {}),
+      });
+    } catch (chartError) {
+      console.warn('Signal chart unavailable:', chartError.message);
+      await ctx.reply('⚠️ Не удалось сформировать график сигнала.').catch(() => {});
+    }
 
   } catch (err) {
     console.error('runUserSignalAnalysis', err);
