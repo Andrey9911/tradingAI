@@ -74,7 +74,7 @@ export function buildMacroJournalReport(snapshot) {
     '📋 Журнал макро-данных',
     `Сессия: ${snapshot.generatedAt}`,
     `Кэш рынка: ${snapshot.marketUpdatedAt || '—'} | TTL: ${snapshot.market?.ttlMs ? `${snapshot.market.ttlMs / 60000} мин` : '—'}${snapshot.market?.activePolling ? ' (активный режим)' : ''}`,
-    `Источники: CCXT ${status('CCXT')} | Yahoo ${status('Yahoo Finance')} | FRED ${status('FRED')} | Finnhub ${status('Finnhub')}`,
+    `Источники: CCXT ${status('CCXT')} | Yahoo ${status('Yahoo Finance')} | FRED ${status('FRED')} | Календарь ${snapshot.calendarSource || '—'} ${status('Finnhub')}`,
     '',
     'Ближайшие события:', events,
     '',
