@@ -1,3 +1,4 @@
+import { calculateStructuralZones, calendarWeeksFromDaily } from './structuralLevels.mjs';
 import { RSI, EMA } from 'technicalindicators';
 import { detectCandlestickPatterns } from './candlestickPatternService.mjs';
 
@@ -125,8 +126,10 @@ export class GeckoOhlcvService {
    * @param {number} limit 
    * @returns {Promise<Array<[number, number, number, number, number, number]>>} Массив свечей [timestamp, open, high, low, close, volume] (от старых к новым)
    */
-  async fetchOhlcvCandles(network, poolAddress, apiTimeframe, aggregate = 1, limit = 200) {
-    const url = `https://api.geckoterminal.com/api/v2/networks/${network}/pools/${poolAddress}/ohlcv/${apiTimeframe}?aggregate=${aggregate}&limit=${limit}`;
+  async fetchOhlcvCandles(network, poolAddress, apiTimeframe, aggregate = 1, limit = 200, tokenAddress = null) {
+    const query = new URLSearchParams({ aggregate: String(aggregate), limit: String(limit) });
+    if (tokenAddress) { query.set('currency', 'usd'); query.set('token', tokenAddress); }
+    const url = `https://api.geckoterminal.com/api/v2/networks/${network}/pools/${poolAddress}/ohlcv/${apiTimeframe}?${query}`;
     const data = await fetchJson(url, { timeoutMs: this.timeoutMs });
     const rawList = data?.data?.attributes?.ohlcv_list || [];
     
@@ -256,6 +259,7 @@ export class GeckoOhlcvService {
     }
 
     const timeframes = {};
+    const structuralZones = {};
 
     // 1. Таймфрейм 30m (minute/15, aggregate=15, 200 свечей = 100 свечей по 30 мин после парной агрегации)
     try {
@@ -299,24 +303,16 @@ export class GeckoOhlcvService {
       console.warn(`⚠️ Error fetching 4h OHLCV: ${err.message}`);
     }
 
-    // 4. Таймфрейм 1w (day/1, 350 свечей, агрегация по 7 дней в 1 неделю)
+    // Daily source is already needed for 1w. Reuse it for 1d zones, no extra call.
     try {
-      const raw1d = await this.fetchOhlcvCandles(network, poolAddress, 'day', 1, 350);
-      const candles1w = [];
-      for (let i = 0; i < raw1d.length; i += 7) {
-        const chunk = raw1d.slice(i, i + 7);
-        if (chunk.length > 0) {
-          const open = chunk[0][1];
-          const close = chunk[chunk.length - 1][4];
-          const high = Math.max(...chunk.map(c => c[2]));
-          const low = Math.min(...chunk.map(c => c[3]));
-          const volume = chunk.reduce((sum, c) => sum + c[5], 0);
-          candles1w.push([chunk[0][0], open, high, low, close, volume]);
-        }
-      }
+      const raw1d = await this.fetchOhlcvCandles(network, poolAddress, 'day', 1, 350, tokenAddress);
+      const asOf = Date.now();
+      const candles1w = calendarWeeksFromDaily(raw1d, asOf);
       timeframes['1w'] = this.calculateTAFromCandles(candles1w, '1w');
+      structuralZones['1d'] = calculateStructuralZones(raw1d, '1d', { asOf, seconds: true });
+      structuralZones['1w'] = calculateStructuralZones(candles1w, '1w', { asOf, seconds: true });
     } catch (err) {
-      console.warn(`⚠️ Error fetching 1w OHLCV: ${err.message}`);
+      console.warn(`⚠️ Error fetching 1d/1w OHLCV: ${err.message}`);
     }
 
     // Определение суммарного тренда
@@ -335,6 +331,7 @@ export class GeckoOhlcvService {
       poolAddress,
       network,
       timeframes,
+      structuralZones,
       overallTrend,
       error: Object.keys(timeframes).length === 0 ? 'Не удалось загрузить ни один таймфрейм' : null,
     };

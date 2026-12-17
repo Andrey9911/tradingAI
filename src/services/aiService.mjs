@@ -600,6 +600,10 @@ ${newsBlock}
     }
 
     if (isSignalAnalysis) {
+      if (input.structuralLevels) {
+        prompt += `\nСтаршие зоны 1D/1W (отдельные ориентиры сценария, не сигнал входа): ${JSON.stringify(input.structuralLevels)}\n`;
+        prompt += 'Различай ближний уровень и старшую структурную зону. Описывай старшую зону условно (следующий ориентир при подтверждённом продолжении). Не подменяй ей вход, стоп или POI. Не смешивай уровни CEX и DEX; при нехватке истории не выдумывай зоны.\n';
+      }
       prompt += `\nCEX timeframes: ${JSON.stringify(input.technical_analysis_timeframes || {}, null, 2)}\nBybit completeness and public data: ${JSON.stringify(input.cex_analysis || {}, null, 2)}\nBTC correlation context: ${JSON.stringify(input.btcCorrelation || null, null, 2)}\n`;
       prompt += '\nBTC correlation rules: HIGH (pearson >= 0.70) means BTC is a major market factor and should be checked against the token direction; MEDIUM (0.40 <= pearson < 0.70) means BTC is one factor among several; LOW (pearson < 0.40) means BTC must not determine the token direction, but BTC regime, volatility, momentum and market stress remain context. Beta is statistical sensitivity, not a forecast and must never be converted directly into a trading signal.\n';
       if (input.cex_analysis?.route === 'CEX_ONLY') {

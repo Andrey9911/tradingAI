@@ -1,3 +1,4 @@
+import { buildSignalStructuralContext, calculateStructuralZones, formatStructuralLevelMap } from '../services/structuralLevels.mjs';
 import { AuthService } from '../services/authService.mjs';
 import { BybitService, getLiquidityLine } from '../services/bybitService.mjs';
 import { AIService } from '../services/aiService.mjs';
@@ -266,6 +267,7 @@ export async function getTechnicalAnalysis(ticker, timeframe = '4h', limit = 200
     const lows = ohlcv.map(candle => candle[3]);
     const closes = ohlcv.map(candle => candle[4]);
     const currentPrice = closes[closes.length - 1];
+    const structuralZones = ['1d', '1w'].includes(timeframe) ? calculateStructuralZones(ohlcv, timeframe) : undefined;
 
     const rsiResult = RSI.calculate({ values: closes, period: 14 });
     const rsi = rsiResult.length > 0 ? rsiResult[rsiResult.length - 1] : null;
@@ -296,7 +298,8 @@ export async function getTechnicalAnalysis(ticker, timeframe = '4h', limit = 200
       ema50: ema50 ? parseFloat(ema50.toFixed(4)) : null,
       support,
       resistance,
-      currentPrice
+      currentPrice,
+      ...(structuralZones ? { structuralZones } : {})
     };
   } catch (err) {
     console.error(`Ошибка в getTechnicalAnalysis для ${ticker}:`, err.message);
@@ -810,7 +813,8 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       spotInstrument,
       linearInstrument,
       technicalAnalysis1h,
-      technicalAnalysis1d
+      technicalAnalysis1d,
+      technicalAnalysis1w
     ] = await Promise.all([
       bybit.getCurrentPrice(symbol).catch(() => null),
       bybit.getKlineHourlyData(symbol, 30).catch(() => ({ closes: [], volumeSpike: null })),
@@ -827,12 +831,14 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       bybit.getInstrumentInfo(symbol, 'spot').catch(() => null),
       bybit.getInstrumentInfo(symbol, 'linear').catch(() => null),
       getTechnicalAnalysis(baseTicker, '1h').catch(() => ({ error: 'TA unavailable' })),
-      getTechnicalAnalysis(baseTicker, '1d').catch(() => ({ error: 'TA unavailable' }))
+      getTechnicalAnalysis(baseTicker, '1d').catch(() => ({ error: 'TA unavailable' })),
+      analysisRoute === 'DEX_ONLY' ? null : getTechnicalAnalysis(baseTicker, '1w', 105).catch(() => null)
     ]);
 
     const { closes, volumeSpike } = klineData || { closes: [], volumeSpike: null };
     const rsi14 = computeRsi(closes, 14);
-    const taTimeframes = { '1h': technicalAnalysis1h, '4h': technicalAnalysis, '1d': technicalAnalysis1d };
+    const { structuralZones: dailyLevels, ...dailySummary } = technicalAnalysis1d ?? {};
+    const taTimeframes = { '1h': technicalAnalysis1h, '4h': technicalAnalysis, '1d': dailySummary };
     const completenessScore = Number(([
       Number.isFinite(currentPrice), closes.length >= 15, spreadPct != null,
       recentTrades.length > 0, deriv?.fundingRate != null || deriv?.oiChangePct != null,
@@ -863,6 +869,12 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       await updateStatus('⚠️ Токен не найден в DEX сетях, продолжаем анализ с CEX данными.');
     }
 
+    const isDexAnalysis = Boolean(analysisRoute !== 'CEX_ONLY' && tokenData);
+    const structuralLevels = buildSignalStructuralContext({
+      dexSelected: isDexAnalysis, tokenData, dex: dexTechnicalAnalysis, bybitPrice: currentPrice,
+      daily: dailyLevels, weekly: technicalAnalysis1w?.structuralZones,
+    });
+    const { structuralZones: _rawDexLevels, ...dexSummary } = dexTechnicalAnalysis ?? {};
     // 3. Aggregate data for AI
     await updateStatus('🤖 Формирую отчет с помощью нейросети...');
     
@@ -892,7 +904,8 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
         completenessScore,
       },
       btcCorrelation,
-      dex_technical_analysis: dexTechnicalAnalysis,
+      dex_technical_analysis: dexTechnicalAnalysis ? dexSummary : null,
+      structuralLevels,
       liquidityClusters: liquidityClusters,
       derivatives: deriv,
       news: newsSentiment,
@@ -1004,7 +1017,6 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       : aiResponse.analysisStatus === 'insufficient_data'
         ? ['⚪', 'НЕДОСТАТОЧНО ДАННЫХ']
         : verdictMap[vUpper] || ['🟡', 'ЖДАТЬ'];
-    const isDexAnalysis = analysisRoute !== 'CEX_ONLY' && tokenData;
     const assetName = escapeHtml(isDexAnalysis ? tokenData.symbol : resolvedTicker.toUpperCase());
     const exchangeName = isDexAnalysis ? escapeHtml(String(tokenData.dex || tokenData.chain || 'DEX').toUpperCase()) : 'Bybit';
     const price = currentPrice ?? tokenData?.price;
@@ -1076,6 +1088,9 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
 
     await ctx.api.deleteMessage(loading.chat.id, loading.message_id).catch(() => {});
     await ctx.reply(report, { parse_mode: 'HTML' });
+    // Keep the deterministic map separate from the model report and Telegram's message limit.
+    await ctx.reply(formatStructuralLevelMap(structuralLevels), { parse_mode: 'HTML' })
+      .catch(error => console.warn('Structural levels reply failed:', error.message));
 
   } catch (err) {
     console.error('runUserSignalAnalysis', err);
