@@ -9,6 +9,11 @@ import { showAutopostingMenu } from './autoposting.mjs';
 import { getAssetType } from './signals.mjs';
 import { runTradeBehaviorAnalysis } from './tradeBehaviorAnalysis.mjs';
 import { macroSessionManager } from '../services/macroSessionManager.mjs';
+import {
+  isBybitPositionMonitorRunning,
+  startBybitPositionMonitor,
+  stopBybitPositionMonitor,
+} from '../services/bybitPositionMonitor.mjs';
 
 
 export const mainMenuComposer = new Composer();
@@ -110,6 +115,34 @@ export async function showMacroJournal(ctx, { force = false } = {}) {
 // Команда /start
 mainMenuComposer.command('start', async (ctx) => {
   await sendMainMenu(ctx);
+  const status = isBybitPositionMonitorRunning() ? 'уже включено' : 'выключено';
+  const keyboard = new InlineKeyboard()
+    .text('Да', 'bybit_watcher_enable')
+    .text('Нет', 'bybit_watcher_disable');
+  await ctx.reply(`Мониторинг открытия и закрытия позиций Bybit сейчас ${status}. Включить соединение?`, {
+    reply_markup: keyboard,
+  });
+});
+
+mainMenuComposer.callbackQuery('bybit_watcher_enable', async ctx => {
+  await ctx.answerCallbackQuery({ text: 'Подключаюсь к Bybit…' }).catch(() => {});
+  if (isBybitPositionMonitorRunning()) {
+    await ctx.reply('Соединение с Bybit уже включено.');
+    return;
+  }
+  try {
+    await startBybitPositionMonitor(ctx);
+    await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+  } catch (error) {
+    await ctx.reply(`Не удалось включить соединение с Bybit: ${error.message}`);
+  }
+});
+
+mainMenuComposer.callbackQuery('bybit_watcher_disable', async ctx => {
+  await ctx.answerCallbackQuery({ text: 'Мониторинг выключен' }).catch(() => {});
+  stopBybitPositionMonitor();
+  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+  await ctx.reply('Соединение с Bybit выключено.');
 });
 
 

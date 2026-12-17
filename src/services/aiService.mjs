@@ -5,11 +5,12 @@ import { z } from 'zod';
  * Переопределение: OPENROUTER_FREE_MODELS="model/a:free,model/b:free"
  */
 export let OPENROUTER_FREE_MODELS = [
-  'openrouter/free',
-  'recursive/flint-v1.0:free',
+  'meta/muse-ember-1.1:free',
   'google/gemma-4-26b-a4b-it:free',
+  'scaledown/toolcall:free',
   'recursive/flint-v1.1:free',
-  'baidu/ernie-5.5-flash-preview:free'
+  'baidu/ernie-5.5-flash-preview:free',
+  'openrouter/free'
 ];
 
 const ROTATE_STATUSES = new Set([408, 429, 502, 503, 504]);

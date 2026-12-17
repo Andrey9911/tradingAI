@@ -12,6 +12,7 @@ import {
 import { listWatchedChannels } from './src/services/watchedChannelService.mjs';
 import { setResearchTelegramChannels } from './src/services/telegramScraperService.mjs';
 import dotenv from 'dotenv';
+import { stopBybitPositionMonitor } from './src/services/bybitPositionMonitor.mjs';
 
 // Получаем переменные окружения
 
@@ -83,6 +84,7 @@ startTelegramSignalWorker();
 const shutdown = async signal => {
   console.log(`${signal}: stopping Telegram workers...`);
   stopTelegramSignalWorker();
+  stopBybitPositionMonitor();
   await TelegramClientManager.shutdownPersistent();
   bot.stop();
 };
