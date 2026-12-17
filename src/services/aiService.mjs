@@ -111,18 +111,21 @@ function onchainPromptSummary(walletIntel, trades) {
       samples.push({ ...compact, source: shortText(source, 64), target: shortText(target, 64) });
     }
   };
-  for (const edge of edges) record(edge.evidence, edge.source, edge.target);
+  for (const edge of edges) record(edge?.evidence, edge?.source, edge?.target);
   for (const node of nodes) {
-    record(node.activityEvidence, undefined, node.address);
-    record(node.swapEvidence, node.address);
+    record(node?.activityEvidence, undefined, node?.address);
+    record(node?.swapEvidence, node?.address);
   }
-  for (const trade of Array.isArray(trades) ? trades : []) record(trade.evidence, trade.evidence?.actor);
+  for (const trade of Array.isArray(trades) ? trades : []) record(trade?.evidence, trade?.evidence?.actor);
 
   const distribution = walletIntel.holderDistribution;
   const featureInput = Array.isArray(walletIntel.features) ? walletIntel.features : [];
   const features = featureInput.slice(0, 8).map(feature => ({
     name: shortText(feature?.name, 48),
-    value: shortText(feature?.value, 48),
+    value: typeof feature?.value === 'boolean' || Number.isFinite(feature?.value)
+      ? feature.value : shortText(feature?.value, 48),
+    confidence: Number.isFinite(feature?.confidence) ? feature.confidence : shortText(feature?.confidence, 24),
+    source: shortText(feature?.source, 80),
     reason: shortText(feature?.reason, 160),
   }));
   return {
@@ -142,28 +145,69 @@ function onchainPromptSummary(walletIntel, trades) {
   };
 }
 
+const verdictAliases = new Map([
+  ...['BUY', 'LONG', 'ЛОНГ', 'ПОКУПАТЬ', 'ПОКУПКА'].map(v => [v, 'BUY']),
+  ...['SELL', 'SHORT', 'ШОРТ', 'ПРОДАВАТЬ', 'ПРОДАЖА'].map(v => [v, 'SELL']),
+  ...['WAIT', 'ЖДАТЬ', 'ОЖИДАНИЕ'].map(v => [v, 'WAIT']),
+  ...['AVOID', 'ИЗБЕГАТЬ', 'ОПАСНО'].map(v => [v, 'AVOID']),
+]);
+const normalizeLabel = v => typeof v === 'string' ? v.trim().toUpperCase() : v;
+const reasonSchema = z.string().trim().min(1).max(500);
+const details = (size, limit) => z.array(z.string().trim().min(1).max(limit)).max(size).default([]);
+const marketVerdictSchema = z.object({
+  verdict: z.preprocess(v => verdictAliases.get(normalizeLabel(v)) ?? v, z.enum(['BUY', 'WAIT', 'AVOID'])),
+  reason: reasonSchema,
+});
 const discoveredAnalysisSchema = z.object({
-  verdict: z.enum(['ПОКУПАТЬ', 'ПРОДАВАТЬ', 'ЖДАТЬ', 'ИЗБЕГАТЬ']),
-  riskLevel: z.enum(['LOW', 'MEDIUM', 'HIGH']),
-  reason: z.string().trim().min(1).max(500),
-  trendStructure: z.array(z.string().trim().min(1).max(240)).max(4),
-  sentimentRisks: z.array(z.string().trim().min(1).max(240)).max(3),
+  verdict: z.preprocess(v => verdictAliases.get(normalizeLabel(v)) ?? v, z.enum(['BUY', 'SELL', 'WAIT', 'AVOID'])),
+  riskLevel: z.preprocess(normalizeLabel, z.enum(['LOW', 'MEDIUM', 'HIGH', 'UNKNOWN'])),
+  reason: reasonSchema,
+  trendStructure: details(4, 240),
+  sentimentRisks: details(3, 240),
   keyLevels: z.object({
-    support: z.array(z.string().trim().min(1).max(80)).max(3),
-    resistance: z.array(z.string().trim().min(1).max(80)).max(3),
-    critical: z.array(z.string().trim().min(1).max(180)).max(3),
-  }),
+    support: details(3, 80),
+    resistance: details(3, 80),
+    critical: details(3, 180),
+  }).prefault({}),
   actionPlan: z.object({
-    long: z.string().trim().min(1).max(240),
-    short: z.string().trim().min(1).max(240),
-  }),
-  dataLimitations: z.array(z.string().trim().min(1).max(180)).max(3),
+    long: z.string().trim().min(1).max(240).optional(),
+    short: z.string().trim().min(1).max(240).optional(),
+  }).default({}),
+  dataLimitations: details(3, 180),
 });
 
-function createFallbackAnalysis(riskLevel, reason) {
+const verdictRu = { BUY: 'ПОКУПАТЬ', SELL: 'ПРОДАВАТЬ', WAIT: 'ЖДАТЬ', AVOID: 'ИЗБЕГАТЬ' };
+
+function decodeVerdict(content, schema) {
+  const raw = content.trim();
+  const fenced = raw.match(/^\x60\x60\x60(?:json)?\s*([\s\S]*?)\s*\x60\x60\x60$/i);
+  let parsed;
+  try { parsed = JSON.parse(fenced?.[1] ?? raw); }
+  catch { throw new Error('AI_INVALID_JSON'); }
+  const result = schema.safeParse(parsed);
+  if (!result.success) {
+    const paths = result.error.issues.map(issue => issue.path.join('.') || 'response');
+    throw new Error('AI_INVALID_SCHEMA: ' + paths.join(', '));
+  }
+  return result.data;
+}
+
+function finiteMetric(value) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+function fmtMetric(value, digits, suffix = '') {
+  const n = finiteMetric(value);
+  return n == null ? 'н/д' : n.toFixed(digits) + suffix;
+}
+function list(value) { return Array.isArray(value) ? value : []; }
+
+function createFallbackAnalysis(riskLevel, reason, analysisStatus = 'unavailable') {
   return {
     verdict: 'ЖДАТЬ',
-    riskLevel: ['LOW', 'MEDIUM', 'HIGH'].includes(riskLevel) ? riskLevel : 'MEDIUM',
+    riskLevel: ['LOW', 'MEDIUM', 'HIGH'].includes(riskLevel) ? riskLevel : 'UNKNOWN',
+    analysisStatus,
     reason: String(reason || 'Недостаточно данных для структурированного вывода.').slice(0, 500),
     trendStructure: [],
     sentimentRisks: [],
@@ -190,82 +234,50 @@ export class AIService {
    * @returns {Promise<{ choices?: unknown[], error?: unknown }>}
    */
   async chatWithModelFallback(opts, onStatusUpdate) {
-    const { messages, max_tokens = 512, temperature = 0.7 } = opts;
+    const { messages, max_tokens = 512, temperature = 0.7, validateContent } = opts;
     let lastErr = null;
-
-    for (let i = 0; i < this.models.length; i++) {
-      const model = this.models[i];
+    const notify = async text => {
+      try { await onStatusUpdate?.(text); } catch { /* UI updates must not discard a valid result. */ }
+    };
+    for (const model of this.models) {
       try {
         const response = await fetch(this.apiUrl, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.apiKey}`,
-          },
+          signal: AbortSignal.timeout(20_000),
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.apiKey}` },
           body: JSON.stringify({
-            model,
-            messages,
-            max_tokens,
-            temperature,
-            ...(opts.response_format ? { response_format: opts.response_format } : {})
+            model, messages, max_tokens, temperature,
+            ...(opts.response_format ? { response_format: opts.response_format } : {}),
           }),
         });
-
-        const text = await response.text();
+        const body = await response.text();
+        if ([401, 402, 403].includes(response.status)) {
+          throw Object.assign(new Error(`OpenRouter HTTP ${response.status}`), { stopRotation: true });
+        }
         let data;
-        try {
-          data = text ? JSON.parse(text) : {};
-        } catch {
-          lastErr = new Error(`OpenRouter: невалидный JSON (${model})`);
-          if (shouldTryNextModel(response.status, {})) continue;
-          throw lastErr;
-        }
-
+        try { data = body ? JSON.parse(body) : {}; }
+        catch { throw new Error(`OpenRouter HTTP ${response.status}: invalid JSON envelope`); }
         if (!response.ok) {
-          if (ROTATE_STATUSES.has(response.status)) {
-            // Если получили 429 или 5xx, уведомляем интерфейс через колбэк
-            if (onStatusUpdate) {
-              await onStatusUpdate(`⚠️ [OpenRouter] ${model} → ${response.status}, следующая модель...`);
-            }
-            continue;
-          }
-          lastErr = new Error(
-            data?.error?.message || `HTTP ${response.status}`,
-          );
-          if (shouldTryNextModel(response.status, data)) {
-            console.warn(
-              `[OpenRouter] ${model} → ${response.status}, следующая модель…`,
-            );
-            if (response.status === 429) await sleep(350 + i * 150);
-            else await sleep(120);
-            continue;
-          }
-          throw lastErr;
+          if (shouldTryNextModel(response.status, data)) await sleep(120);
+          throw new Error(`OpenRouter HTTP ${response.status}`);
         }
-
-        if (data?.choices?.[0]?.message?.content != null) {
-          return data;
+        const choice = data?.choices?.[0];
+        if (data?.error || choice?.error || choice?.message?.refusal
+            || (choice?.finish_reason != null && choice.finish_reason !== 'stop')) {
+          throw new Error(`OpenRouter: incomplete or rejected response (${choice?.finish_reason ?? 'error'})`);
         }
-
-        if (data.error && shouldTryNextModel(200, data)) {
-          console.warn(
-            `[OpenRouter] ${model} error in body, следующая модель…`,
-            data.error,
-          );
-          lastErr = new Error(data.error.message || 'OpenRouter error');
-          await sleep(200);
-          continue;
-        }
-
+        const content = choice?.message?.content;
+        if (typeof content !== 'string' || !content.trim()) throw new Error('OpenRouter: empty content');
+        validateContent?.(content);
         return data;
-      } catch (err) {
-        if (onStatusUpdate) {
-          await onStatusUpdate(`❌ Ошибка сети на ${model}, пробую другую...`);
-        }
+      } catch (error) {
+        if (error.stopRotation) throw error;
+        lastErr = error;
+        await notify(`⚠️ [OpenRouter] ${model}: ответ недоступен или не прошёл проверку.`);
       }
     }
+    throw lastErr ?? new Error('OpenRouter: модели недоступны');
 
-    throw lastErr ?? new Error('OpenRouter: все бесплатные модели недоступны');
   }
 
   /** Получает совет от ИИ по выставленному лимитному ордеру на основе текущих метрик. */
@@ -348,20 +360,23 @@ ${buyText}
 
   /** Оценивает точку входа с помощью ИИ на основе метрик объема, RSI, Funding и Open Interest. */
   async evaluateEntrySignal(metrics, onStatusUpdate = null) {
-    const closesStr = metrics.closes?.length
-      ? metrics.closes.map(c => c.toFixed(8)).join(',')
-      : 'нет';
-
-    // Форматируем новые метрики для промпта
-    const oiChange = metrics.oiChangePct != null ? `${metrics.oiChangePct > 0 ? '+' : ''}${metrics.oiChangePct.toFixed(2)}% (за 1ч)` : 'н/д (нет фьючерсов)';
-    const fundRate = metrics.fundingRate != null ? `${metrics.fundingRate.toFixed(4)}%` : 'н/д';
-    const ls = metrics.lsRatio != null ? metrics.lsRatio.toFixed(2) : 'н/д';
-    const vSpike = metrics.volumeSpike != null ? `${metrics.volumeSpike.toFixed(2)}x` : 'н/д';
+    // Keep candle order; do not bridge a missing last or penultimate close.
+    const closes = list(metrics.closes).slice(-30).map(finiteMetric);
+    const last = closes.at(-1), previous = closes.at(-2);
+    const closeTimes = list(metrics.candleCloseTimes);
+    const start = closeTimes.at(-2), end = closeTimes.at(-1);
+    const hasWindow = closeTimes.length === closes.length && end - start === 3_600_000;
+    const change1h = hasWindow && last > 0 && previous > 0 ? (last / previous - 1) * 100 : null;
+    const alignedOi = change1h != null && metrics.oiWindow?.start === start && metrics.oiWindow?.end === end;
+    const oiChange = fmtMetric(metrics.oiChangePct, 2, '% (за 1ч)');
+    const fundRate = fmtMetric(metrics.fundingRate, 4, '%');
+    const ls = fmtMetric(metrics.lsRatio, 2);
+    const vSpike = fmtMetric(metrics.volumeSpike, 2, 'x');
     const newsSummary = metrics.newsSentiment
       ? JSON.stringify({
         overall: metrics.newsSentiment.overall,
         sentimentScore: metrics.newsSentiment.sentimentScore,
-        importantNews: (metrics.newsSentiment['important-news'] || []).slice(0, 5).map((item) => ({
+        importantNews: list(metrics.newsSentiment['important-news']).filter(Boolean).slice(0, 5).map((item) => ({
           title: item.title,
           priority: item.priority,
           importance: item.importance,
@@ -374,9 +389,12 @@ ${buyText}
     const prompt = `Ты профессиональный крипто-трейдер и аналитик. Оцени вероятность прибыльного входа (BUY) для монеты в ближайшие 24-48 часов.
 
 Символ: ${metrics.symbol}
-Текущая цена: ${metrics.lastPrice} (Изменение 24ч: ${metrics.change24h.toFixed(2)}%)
-RSI(14) по закрытиям 1h: ${metrics.rsi14 != null ? metrics.rsi14.toFixed(2) : 'н/д'}
-Спред стакана (ликвидность): ${metrics.spreadPct != null ? metrics.spreadPct.toFixed(4) + '%' : 'н/д'}
+Текущая цена: ${finiteMetric(metrics.lastPrice) ?? 'н/д'} (Изменение 24ч: ${fmtMetric(metrics.change24h, 2, '%')})
+Изменение между двумя последними переданными закрытиями 1h: ${fmtMetric(change1h, 2, '%')}; ${alignedOi ? 'окна цены и OI совпадают' : 'окна цены и OI не подтверждены: не объединяй их в вывод'}.
+Ряд цен 1h (старые → новые; null = нет данных): ${JSON.stringify(closes)}
+Объём 24ч: ${finiteMetric(metrics.volume24h) ?? 'н/д'}; оборот 24ч: ${finiteMetric(metrics.turnover24h) ?? 'н/д'}
+RSI(14) по закрытиям 1h: ${fmtMetric(metrics.rsi14, 2)}
+Спред стакана: ${fmtMetric(metrics.spreadPct, 4, '%')}
 
 📊 ДЕРИВАТИВНЫЕ И ОБЪЕМНЫЕ МЕТРИКИ:
 - Open Interest (OI) Change: ${oiChange} -> Приток или отток ликвидности.
@@ -388,10 +406,10 @@ RSI(14) по закрытиям 1h: ${metrics.rsi14 != null ? metrics.rsi14.toFi
 ${newsSummary}
 
 ИНСТРУКЦИЯ ПО ЛОГИКЕ АНАЛИЗА (Строго применяй!):
-1. Логика OI + Цена:
-   - Цена растет + OI растет = Истинный бычий тренд, аккумуляция лонгов [Bullish].
+1. Логика OI + Цена (только для совпадающих окон):
+   - Цена растет + OI растет = Возможное усиление бычьего движения; OI сам по себе не определяет сторону [Bullish].
    - Цена растет + OI падает = Фиксация прибыли, тренд выдыхается (Short Cover) [Caution/Bearish].
-   - Цена падает + OI растет = Агрессивные продажи, аккумуляция шортов [Bearish].
+   - Цена падает + OI растет = Возможное усиление нисходящего движения; OI сам по себе не определяет сторону [Bearish].
 2. Объемы и RSI: Учитывай зоны перекупленности (RSI > 70) и перепроданности (RSI < 30). Volume Spike > 2.0x подтверждает силу текущего движения.
 3. Funding: Сильно отрицательный фандинг при растущей цене и растущем OI — признак мощного шорт-сквиза (сигнал BUY).
 
@@ -399,27 +417,17 @@ ${newsSummary}
 Ответь СТРОГО одной строкой JSON без markdown: {"verdict":"BUY"|"WAIT"|"AVOID","reason":"кратко по-русски, укажи влияние OI/Funding"}`;
 
     try {
+      const parse = content => decodeVerdict(content, marketVerdictSchema);
       const data = await this.chatWithModelFallback({
         messages: [{ role: 'user', content: prompt }],
-        max_tokens: 100000,
+        max_tokens: 1024,
         temperature: 0.35,
-      }, onStatusUpdate); // <-- Передаем колбэк дальше
-
-      const raw = data.choices[0].message.content || '';
-      const jsonMatch = raw.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) {
-        return { verdict: 'WAIT', reason: 'Не удалось разобрать ответ ИИ.' };
-      }
-      const parsed = JSON.parse(jsonMatch[0]);
-      const v = String(parsed.verdict || '').toUpperCase();
-      const verdict = v === 'BUY' ? 'BUY' : v === 'AVOID' ? 'AVOID' : 'WAIT';
-      return {
-        verdict,
-        reason: String(parsed.reason || '').slice(0, 500),
-      };
+        validateContent: parse,
+      }, onStatusUpdate);
+      return { ...parse(data.choices[0].message.content), analysisStatus: 'ok' };
     } catch (err) {
-      console.error('evaluateEntrySignal:', err);
-      return { verdict: 'WAIT', reason: 'Ошибка запроса к ИИ.' };
+      console.error('evaluateEntrySignal:', err.message);
+      return { verdict: 'WAIT', reason: 'ИИ не вернул проверяемый вердикт.', analysisStatus: 'unavailable' };
     }
   }
 
@@ -470,22 +478,26 @@ ${rawText.slice(0, 12000)}
    * @param {Array} [researchContext] - Дополнительный контекст ресерча
    * @returns {Promise<{ verdict: string, riskLevel: string, reason: string }>}
    */
-  async evaluateDiscoveredToken(input, onStatusUpdate = null, researchContext = []) {
-    const researchText = Array.isArray(researchContext) && researchContext.length
-      ? researchContext
-        .map((item, index) => `${index + 1}. ${item.summary || item.insights || ''}\nSignals: ${(item.signals || []).join(', ')}`)
+  async evaluateDiscoveredToken(input = {}, onStatusUpdate = null, researchContext = []) {
+    input ??= {};
+    const research = list(researchContext).filter(item => item && typeof item === 'object');
+    const researchText = research.length
+      ? research
+        .map((item, index) => `${index + 1}. ${item.summary || item.insights || ''}\nSignals: ${list(item.signals).filter(s => typeof s === 'string').join(', ')}`)
         .join('\n\n')
         .slice(0, 5000)
       : 'нет свежего short-term research context';
 
     // Проверяем тип входных данных (Signal Analysis или Web3 Discovery)
-    const isSignalAnalysis = Boolean(input && (input.ticker || input.description || input.market || input.technical_analysis));
+    const isSignalAnalysis = input.analysisKind != null
+      ? input.analysisKind === 'signal'
+      : Boolean(input.ticker || input.description || input.market || input.technical_analysis);
 
     const holderCoverage = (isSignalAnalysis ? input.onchain : input.walletIntel)?.holderCoverage;
     if (holderCoverage && holderCoverage.status !== 'SAMPLED') {
       const reason = 'Недостаточно on-chain данных о кошельках Solana; риск не оценён.';
       return {
-        ...createFallbackAnalysis('UNKNOWN', reason),
+        ...createFallbackAnalysis('UNKNOWN', reason, 'insufficient_data'),
         riskLevel: 'UNKNOWN',
         dataLimitations: [reason],
       };
@@ -503,7 +515,7 @@ ${rawText.slice(0, 12000)}
       ? JSON.stringify({
         overall: newsSentiment.overall,
         sentimentScore: newsSentiment.sentimentScore,
-        importantNews: (newsSentiment['important-news'] || []).slice(0, 8).map((item) => ({
+        importantNews: list(newsSentiment['important-news']).filter(Boolean).slice(0, 8).map((item) => ({
           title: item.title,
           priority: item.priority,
           importance: item.importance,
@@ -532,7 +544,6 @@ ${rawText.slice(0, 12000)}
 Ликвидность стакана CEX: ${JSON.stringify(input.liquidityClusters || {}, null, 2)}
 DEX TA: ${JSON.stringify(input.dex_technical_analysis || {}, null, 2)}
 Деривативы (Funding/OI/LS): ${JSON.stringify(input.derivatives || {}, null, 2)}
-Новости: ${JSON.stringify(input.news || {}, null, 2)}
 
 ПРИОРИТЕТ 2 — On-chain Wallet Intelligence (Признаки и Risk Level):
 ${onchainBlock}
@@ -549,9 +560,7 @@ ${newsBlock}
 3. Оцени соответствие сигнала рыночной обстановке с учетом направления (LONG/SHORT), если оно указано.
 4. Отвечай СТРОГО на русском языке. Вердикт должен быть строго одним из: "ПОКУПАТЬ", "ПРОДАВАТЬ", "ЖДАТЬ", "ИЗБЕГАТЬ".
 5. Если есть Take Profit/Stop Loss в сигнале, то в вердикте укажи твою точку зрения по поводу этих уровней.
-6.Основываясь на техническом анализе и кластеру ликвидности, укажи примерные значения входа в сделку (учитывай пробития ниже уровней)
-Ответь  без markdown:
-{"verdict":"ПОКУПАТЬ"|"ПРОДАВАТЬ"|"ЖДАТЬ"|"ИЗБЕГАТЬ","riskLevel":"LOW"|"MEDIUM"|"HIGH","reason":"по-русски, 1-5 предложения, опирайся в первую очередь на признаки и риск-профиль. при анализе cex выдай вердикт о примерных будущих прогнозах, основываясь на уровнях поддержки, сопротивления, объёмах, инсайдерах и исторических данных."}`;
+6. Указывай уровни входа только при наличии подтверждающих рыночных данных.`;
     } else {
       prompt = `Ты профессиональный Web3-аналитик мемкоинов и новых DEX-пулов. Торговля НЕ автоматическая: нужен сигнал для ручного решения.
 
@@ -587,9 +596,7 @@ ${newsBlock}
 1. Считай риск и признаки эвристиками, не доказательством контроля. indexed_swap — сделка от индексатора, actor — отправитель транзакции, не доказанный покупатель. native_transfer и token_transfer — переводы, не swaps. account_activity — только активность аккаунта. shared_source и time_coincidence — косвенные связи, не координация. Не считай пропуск данных нулём.
 2. **ВТОРОСТЕПЕННЫЙ ПРИОРИТЕТ — СЫРЫЕ ДАННЫЕ**: Сырые метрики токена (ликвидность, объемы, buy/sell pressure, возраст пула) используй ВО ВТОРУЮ ОЧЕРЕДЬ как дополнительный контекст или если riskLevel = UNKNOWN / on-chain признаки отсутствуют.
 3. Research context: учти свежие инсайты из Telegram-каналов.
-4. Отвечай СТРОГО на русском языке. Вердикт должен быть строго одним из: "ПОКУПАТЬ", "ЖДАТЬ", "ИЗБЕГАТЬ".
-
-Ответь СТРОГО одной строкой JSON без markdown: {"verdict":"ПОКУПАТЬ"|"ЖДАТЬ"|"ИЗБЕГАТЬ","riskLevel":"LOW"|"MEDIUM"|"HIGH","reason":"по-русски, 1-2 предложения, обязательно опирайся на признаки и риск-профиль"}`;
+4. Для Web3 Discovery не возвращай вердикт "ПРОДАВАТЬ".`;
     }
 
     if (isSignalAnalysis) {
@@ -601,8 +608,8 @@ ${newsBlock}
     }
 
     prompt += `\n\nФОРМАТ ОТВЕТА (строго JSON, без markdown):\n{
-  "verdict": "ПОКУПАТЬ|ПРОДАВАТЬ|ЖДАТЬ|ИЗБЕГАТЬ",
-  "riskLevel": "LOW|MEDIUM|HIGH",
+  "verdict": "${isSignalAnalysis ? 'ПОКУПАТЬ|ПРОДАВАТЬ|ЖДАТЬ|ИЗБЕГАТЬ' : 'ПОКУПАТЬ|ЖДАТЬ|ИЗБЕГАТЬ'}",
+  "riskLevel": "LOW|MEDIUM|HIGH|UNKNOWN",
   "reason": "краткий итог до 500 символов",
   "trendStructure": ["до 4 коротких наблюдений по таймфреймам/EMA и BTC, только если данные есть"],
   "sentimentRisks": ["до 3 подтвержденных данными факторов сентимента/риска"],
@@ -610,51 +617,26 @@ ${newsBlock}
   "actionPlan": { "long": "условие или почему вход не подтвержден", "short": "условие или почему вход не подтвержден" },
   "dataLimitations": ["только существенные отсутствующие данные"]
 }
-Не выдумывай метрики или уровни: уровни указывай только если они явно есть во входных данных; иначе оставь соответствующий массив пустым. При отсутствии подтвержденного сценария укажи ожидание в actionPlan. Не смешивай ИЗБЕГАТЬ (не входить из-за риска) с ЖДАТЬ (нужны подтверждения). Все текстовые поля — на русском и короткими фразами.`;
+Обязательны verdict, riskLevel, reason. Дополнительные поля включай при наличии данных. Не выдумывай метрики или уровни: уровни указывай только если они явно есть во входных данных; иначе оставь соответствующий массив пустым. При отсутствии подтвержденного сценария укажи ожидание в actionPlan. Не смешивай ИЗБЕГАТЬ (не входить из-за риска) с ЖДАТЬ (нужны подтверждения). Все текстовые поля — на русском и короткими фразами.`;
 
     try {
+      const parse = content => {
+        const result = decodeVerdict(content, discoveredAnalysisSchema);
+        if (!isSignalAnalysis && result.verdict === 'SELL') throw new Error('AI_INVALID_SCHEMA: verdict for Web3');
+        return result;
+      };
       const data = await this.chatWithModelFallback({
         messages: [{ role: 'user', content: prompt }],
-        max_tokens: 50000,
+        max_tokens: 2500,
         temperature: 0.4,
         response_format: { type: 'json_object' },
+        validateContent: parse,
       }, onStatusUpdate);
-      const raw = data?.choices?.[0]?.message?.content?.trim() || '';
-      const jsonMatch = raw.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) {
-        return createFallbackAnalysis(riskLevel, raw.slice(0, 500) || 'ИИ не вернул структурированный ответ.');
-      }
-
-      const parsed = JSON.parse(jsonMatch[0]);
-      const verdictRaw = String(parsed.verdict || '').trim().toUpperCase();
-      const riskRaw = String(parsed.riskLevel || riskLevel || '').toUpperCase();
-
-      let verdict = 'ЖДАТЬ';
-      if (['BUY', 'ПОКУПАТЬ', 'ПОКУПКА', 'LONG', 'ЛОНГ'].includes(verdictRaw)) verdict = 'ПОКУПАТЬ';
-      else if (['SELL', 'ПРОДАВАТЬ', 'ПРОДАЖА', 'SHORT', 'ШОРТ'].includes(verdictRaw)) verdict = 'ПРОДАВАТЬ';
-      else if (['AVOID', 'ИЗБЕГАТЬ', 'ОПАСНО'].includes(verdictRaw)) verdict = 'ИЗБЕГАТЬ';
-      else if (['WAIT', 'ЖДАТЬ', 'ОЖИДАНИЕ'].includes(verdictRaw)) verdict = 'ЖДАТЬ';
-
-      const normalized = discoveredAnalysisSchema.safeParse({
-        ...parsed,
-        verdict,
-        riskLevel: riskRaw === 'LOW' ? 'LOW' : riskRaw === 'HIGH' ? 'HIGH' : 'MEDIUM',
-        trendStructure: Array.isArray(parsed.trendStructure) ? parsed.trendStructure : [],
-        sentimentRisks: Array.isArray(parsed.sentimentRisks) ? parsed.sentimentRisks : [],
-        keyLevels: parsed.keyLevels || {},
-        actionPlan: parsed.actionPlan || {},
-        dataLimitations: Array.isArray(parsed.dataLimitations) ? parsed.dataLimitations : [],
-      });
-      if (!normalized.success) {
-        console.warn('evaluateDiscoveredToken: invalid structured response', normalized.error.issues);
-        return createFallbackAnalysis(riskLevel, String(parsed.reason || 'Структура ответа ИИ не прошла проверку.').slice(0, 500));
-      }
-      return {
-        ...normalized.data,
-      };
+      const result = parse(data.choices[0].message.content);
+      return { ...result, verdict: verdictRu[result.verdict], analysisStatus: 'ok' };
     } catch (err) {
-      console.error('evaluateDiscoveredToken:', err);
-      return createFallbackAnalysis(riskLevel, 'Ошибка AI-анализа.');
+      console.error('evaluateDiscoveredToken:', err.message);
+      return createFallbackAnalysis(riskLevel, 'ИИ не вернул проверяемый вердикт.');
     }
   }
 

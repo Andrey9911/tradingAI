@@ -738,6 +738,7 @@ export class BybitService {
 
       let fundingRate = null;
       let oiChangePct = null;
+      let oiWindow = null;
       let lsRatio = null;
 
       if (tickerResp.retCode === 0 && tickerResp.result?.list?.length) {
@@ -745,9 +746,16 @@ export class BybitService {
       }
 
       if (oiResp.retCode === 0 && oiResp.result?.list?.length >= 2) {
-        const currentOi = parseFloat(oiResp.result.list[0].openInterest);
-        const prevOi = parseFloat(oiResp.result.list[1].openInterest);
-        oiChangePct = ((currentOi - prevOi) / prevOi) * 100;
+        const [latest, previous] = [...oiResp.result.list].sort((a, b) => Number(b.timestamp) - Number(a.timestamp));
+        const currentOi = Number(latest.openInterest);
+        const prevOi = Number(previous.openInterest);
+        const end = Number(latest.timestamp);
+        const start = Number(previous.timestamp);
+        if (currentOi > 0 && prevOi > 0 && Number.isFinite(currentOi)
+            && Number.isFinite(prevOi) && start > 0 && end - start === 3_600_000) {
+          oiChangePct = (currentOi / prevOi - 1) * 100;
+          oiWindow = { start, end };
+        }
       }
 
       if (lsResp.retCode === 0 && lsResp.result?.list?.length) {
@@ -756,7 +764,7 @@ export class BybitService {
         lsRatio = sellRatio > 0 ? (buyRatio / sellRatio) : null;
       }
 
-      return { fundingRate, oiChangePct, lsRatio };
+      return { fundingRate, oiChangePct, lsRatio, oiWindow };
     } catch (err) {
       // Монета может не торговаться на фьючерсах
       return { fundingRate: null, oiChangePct: null, lsRatio: null };
@@ -766,12 +774,12 @@ export class BybitService {
   /**
    * Закрытия свечей 1h + Объемы для расчета Volume Spike
    */
-  async getKlineHourlyData(symbol, limit = 30) {
+  async getKlineHourlyData(symbol, limit = 30, { closedOnly = false } = {}) {
     const resp = await this.client.getKline({
       category: 'spot',
       symbol,
       interval: '60',
-      limit,
+      limit: closedOnly ? Math.min(1000, limit + 1) : limit,
     });
     
     if (resp.retCode !== 0 || !resp.result?.list?.length) {
@@ -779,14 +787,17 @@ export class BybitService {
     }
 
     const rows = resp.result.list;
+    const asOf = Number(resp.time) > 0 ? Number(resp.time) : Date.now();
     const sorted = rows
       .map(row => ({ 
         t: Number(row[0]), 
         c: parseFloat(row[4]), // Close
         v: parseFloat(row[5])  // Volume
       }))
-      .filter(x => Number.isFinite(x.c) && Number.isFinite(x.v))
-      .sort((a, b) => a.t - b.t);
+      .filter(x => Number.isFinite(x.c) && Number.isFinite(x.v)
+        && (!closedOnly || (x.t > 0 && x.t + 3_600_000 <= asOf)))
+      .sort((a, b) => a.t - b.t)
+      .slice(-limit);
 
     const closes = sorted.map(x => x.c);
     const volumes = sorted.map(x => x.v);
@@ -800,7 +811,8 @@ export class BybitService {
       volumeSpike = avgVol > 0 ? (currentVol / avgVol) : null;
     }
 
-    return { closes, volumeSpike };
+    const candleCloseTimes = sorted.map(x => x.t + 3_600_000);
+    return { closes, volumeSpike, candleCloseTimes };
   }
   /**
    * Получить доступный баланс USDT на спотовом аккаунте

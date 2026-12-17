@@ -9,7 +9,7 @@ import {
 } from '../src/services/telegramSignalIngestionService.mjs';
 import { publicChannelHandle } from '../src/services/watchedChannelService.mjs';
 
-assert.equal(extractFourHourSetupSymbol('idea\n$init   4H\nwatch'), 'INITUSDT');
+assert.equal(extractFourHourSetupSymbol('idea\n$init   4H\nwatch'), 'INIT');
 assert.equal(extractFourHourSetupSymbol('$BTCUSDT\n4h'), 'BTCUSDT');
 assert.equal(extractFourHourSetupSymbol('$INIT 1h'), null);
 assert.equal(publicChannelHandle('https://t.me/example_channel/123'), '@example_channel');
@@ -20,7 +20,7 @@ const album = collectSignalCandidates([
 ]);
 assert.equal(album.length, 1);
 assert.equal(album[0].messageId, '10');
-assert.equal(album[0].symbol, 'INITUSDT');
+assert.equal(album[0].symbol, 'INIT');
 
 const storageDir = await mkdtemp(path.join(tmpdir(), 'tradingai-signals-'));
 const createdRows = [];
@@ -34,6 +34,7 @@ const messages = [
 ];
 
 const fakeClient = {
+  async getEntity(handle) { return { handle }; },
   async *iterMessages() {
     for (const message of messages) {
       yieldedIds.push(message.id);
@@ -74,7 +75,7 @@ try {
   assert.equal(createdRows.length, 1);
   assert.equal(createdRows[0].channelId, '12345');
   assert.equal(createdRows[0].messageId, '104');
-  assert.equal(createdRows[0].symbol, 'INITUSDT');
+  assert.equal(createdRows[0].symbol, 'INIT');
   assert.equal(createdRows[0].direction, 'long');
   assert.equal(createdRows[0].entryPrice, 0);
   assert.equal(createdRows[0].status, 'ANALYZING');

@@ -170,7 +170,7 @@ export async function runWeb3Discovery(ctx) {
         const address = String(token.address || '').toLowerCase();
         return !symbol && !address ? true : haystack.includes(symbol) || haystack.includes(address) || researchContext.length <= 2;
       });
-      const aiResult = await ai.evaluateDiscoveredToken(token, updateStatus, relevantResearch.length ? relevantResearch : researchContext.slice(0, 2));
+      const aiResult = await ai.evaluateDiscoveredToken({ ...token, analysisKind: 'discovery' }, updateStatus, relevantResearch.length ? relevantResearch : researchContext.slice(0, 2));
       console.log(aiResult);
 
       enriched.push({ ...token, ai: aiResult });
@@ -192,7 +192,7 @@ export async function runWeb3Discovery(ctx) {
       const name = escapeHtml(token.symbol || shortAddress(token.address));
       
       let tokenText = `🔹 <b>${index + 1}. ${name}</b> | <code>${escapeHtml(token.chain)}</code>\n`;
-      tokenText += `<b>Verdict:</b> ${verdictTag(token.ai.verdict)} | <b>Risk:</b> ${riskTag(token.ai.riskLevel)}\n`;
+      tokenText += `<b>Verdict:</b> ${token.ai.analysisStatus === 'unavailable' ? 'ИИ недоступен' : token.ai.analysisStatus === 'insufficient_data' ? 'Недостаточно данных' : verdictTag(token.ai.verdict)} | <b>Risk:</b> ${riskTag(token.ai.riskLevel)}\n`;
       tokenText += `🔗 <code>${escapeHtml(shortAddress(token.address))}</code>\n`;
       tokenText += `💰 <b>MC:</b> ${formatUsd(token.marketCap)} | 💧 <b>Liq:</b> ${formatUsd(token.liquidityUsd)} | 📊 <b>Vol:</b> ${formatUsd(token.volume24h)}\n`;
       tokenText += `👥 <b>Holders:</b> ${token.holders} | 📈 <b>B/S:</b> ${token.buys24h}/${token.sells24h} | ⏱ <b>Age:</b> ${Math.round(token.ageMinutes)}m\n`;

@@ -132,6 +132,7 @@ export async function checkWaitingSignals({
       }
 
       const analysis = await ai.evaluateDiscoveredToken({
+        analysisKind: 'signal',
         ticker: symbol,
         direction: signal.direction.toUpperCase(),
         description: `Повторная проверка WAITING-сигнала. Entry: ${signal.entry_price}; POI: ${signal.poi_low ?? '—'}–${signal.poi_high ?? '—'}.`,
@@ -144,11 +145,17 @@ export async function checkWaitingSignals({
         cex_analysis: { route: 'CEX_ONLY', exchange: 'Bybit', symbol, category, instrument },
       }, onStatusUpdate);
 
-      const status = statusFromAnalysis(signal.direction, analysis?.verdict);
+      const status = !analysis || (analysis.analysisStatus && analysis.analysisStatus !== 'ok')
+        ? 'WAITING'
+        : statusFromAnalysis(signal.direction, analysis.verdict);
       await persist(signal, status, status === 'WAITING'
         ? { nextCheckAt: new Date(now.getTime() + recheckMinutes * 60000).toISOString() }
         : undefined);
-      results.push({ signal, status, currentPrice, analysis });
+      results.push({
+        signal, status, currentPrice, analysis,
+        ...(!analysis || (analysis.analysisStatus && analysis.analysisStatus !== 'ok')
+          ? { reason: 'ai_unavailable' } : {}),
+      });
     } catch (error) {
       console.error(`checkWaitingSignals: failed for signal ${signal.id}:`, error);
       results.push({ signal, status: 'WAITING', reason: 'check_failed' });
@@ -545,7 +552,7 @@ export async function runSignalSearch(ctx) {
 
       // --- НОВЫЕ МЕТРИКИ ---
       // Получаем свечи и всплеск объема
-      const { closes, volumeSpike } = await bybit.getKlineHourlyData(sym, 30);
+      const { closes, volumeSpike, candleCloseTimes } = await bybit.getKlineHourlyData(sym, 30, { closedOnly: true });
       const rsi14 = computeRsi(closes, 14);
       
       const spreadPct = await bybit.getBidAskSpreadPct(sym);
@@ -569,6 +576,8 @@ export async function runSignalSearch(ctx) {
         rsi14,
         spreadPct,
         closes,
+        candleCloseTimes,
+        oiWindow: deriv.oiWindow,
         // Добавляем новые метрики в объект:
         fundingRate: deriv.fundingRate,
         oiChangePct: deriv.oiChangePct,
@@ -580,6 +589,7 @@ export async function runSignalSearch(ctx) {
       buyRows.push({
         symbol: sym,
         verdict: verdict.verdict,
+        analysisStatus: verdict.analysisStatus,
         reason: verdict.reason,
         rsi14,
         spreadPct,
@@ -623,7 +633,7 @@ export async function runSignalSearch(ctx) {
       buyRows.forEach(r => {
         const isBuy = r.verdict === 'BUY';
         const tag =
-          r.verdict === 'BUY'
+          r.analysisStatus === 'unavailable' ? '⚪ ИИ недоступен' : r.verdict === 'BUY'
             ? '🟢 BUY'
             : r.verdict === 'AVOID'
               ? '🔴 AVOID'
@@ -803,10 +813,10 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       technicalAnalysis1d
     ] = await Promise.all([
       bybit.getCurrentPrice(symbol).catch(() => null),
-      bybit.getKlineHourlyData(symbol, 30).catch(() => ({ closes: [], volumeSpike: 0 })),
+      bybit.getKlineHourlyData(symbol, 30).catch(() => ({ closes: [], volumeSpike: null })),
       bybit.getBidAskSpreadPct(symbol).catch(() => null),
-      bybit.get24hChange(symbol).catch(() => 0),
-      bybit.get24hVolume(symbol).catch(() => 0),
+      bybit.get24hChange(symbol).catch(() => null),
+      bybit.get24hVolume(symbol).catch(() => null),
       bybit.getDerivativesContext(symbol).catch(() => ({ fundingRate: null, oiChangePct: null, lsRatio: null })),
       getNewsSentiment(baseTicker).catch(() => null),
       getTechnicalAnalysis(baseTicker, '4h').catch(() => ({ error: 'Не удалось рассчитать ТА' })),
@@ -820,7 +830,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       getTechnicalAnalysis(baseTicker, '1d').catch(() => ({ error: 'TA unavailable' }))
     ]);
 
-    const { closes, volumeSpike } = klineData || { closes: [], volumeSpike: 0 };
+    const { closes, volumeSpike } = klineData || { closes: [], volumeSpike: null };
     const rsi14 = computeRsi(closes, 14);
     const taTimeframes = { '1h': technicalAnalysis1h, '4h': technicalAnalysis, '1d': technicalAnalysis1d };
     const completenessScore = Number(([
@@ -857,13 +867,14 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     await updateStatus('🤖 Формирую отчет с помощью нейросети...');
     
     const aggregatedData = {
+      analysisKind: 'signal',
       ticker: resolvedTicker,
       direction,
       description,
       market: {
-        price: currentPrice || tokenData?.price,
-        change24h: change24h || tokenData?.priceChange24h,
-        volume24h: volume24h || tokenData?.volume24h,
+        price: currentPrice ?? tokenData?.price ?? null,
+        change24h: change24h ?? tokenData?.priceChange24h ?? null,
+        volume24h: volume24h ?? tokenData?.volume24h ?? null,
         rsi14,
         spreadPct,
         volumeSpike,
@@ -917,7 +928,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     const sourceMessageId = ctx.message?.message_id ?? ctx.callbackQuery?.message?.message_id;
     if (
       ['long', 'short'].includes(normalizedDirection)
-      && Number.isFinite(signalEntryPrice)
+      && Number.isFinite(signalEntryPrice) && signalEntryPrice > 0
       && ctx.chat?.id != null
       && sourceMessageId != null
     ) {
@@ -927,13 +938,14 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
         symbol,
         direction: normalizedDirection,
         entryPrice: signalEntryPrice,
-        poiLow: Number.isFinite(Number(technicalAnalysis?.support))
+        poiLow: technicalAnalysis?.support != null && Number.isFinite(Number(technicalAnalysis.support)) && Number(technicalAnalysis.support) > 0
           ? Number(technicalAnalysis.support)
           : null,
-        poiHigh: Number.isFinite(Number(technicalAnalysis?.resistance))
+        poiHigh: technicalAnalysis?.resistance != null && Number.isFinite(Number(technicalAnalysis.resistance)) && Number(technicalAnalysis.resistance) > 0
           ? Number(technicalAnalysis.resistance)
           : null,
-        status: statusFromAnalysis(normalizedDirection, aiResponse?.verdict),
+        status: aiResponse.analysisStatus === 'ok'
+          ? statusFromAnalysis(normalizedDirection, aiResponse.verdict) : 'WAITING',
       });
     }
 
@@ -987,7 +999,11 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       SELL: ['🔴', 'ШОРТ'], ПРОДАВАТЬ: ['🔴', 'ШОРТ'], ПРОДАЖА: ['🔴', 'ШОРТ'], SHORT: ['🔴', 'ШОРТ'], ШОРТ: ['🔴', 'ШОРТ'],
       AVOID: ['⛔', 'ИЗБЕГАТЬ'], ИЗБЕГАТЬ: ['⛔', 'ИЗБЕГАТЬ'], WAIT: ['🟡', 'ЖДАТЬ'], ЖДАТЬ: ['🟡', 'ЖДАТЬ'], ОЖИДАНИЕ: ['🟡', 'ЖДАТЬ'],
     };
-    const [verdictEmoji, verdictLabel] = verdictMap[vUpper] || ['🟡', 'ЖДАТЬ'];
+    const [verdictEmoji, verdictLabel] = aiResponse.analysisStatus === 'unavailable'
+      ? ['⚪', 'ИИ НЕДОСТУПЕН']
+      : aiResponse.analysisStatus === 'insufficient_data'
+        ? ['⚪', 'НЕДОСТАТОЧНО ДАННЫХ']
+        : verdictMap[vUpper] || ['🟡', 'ЖДАТЬ'];
     const isDexAnalysis = analysisRoute !== 'CEX_ONLY' && tokenData;
     const assetName = escapeHtml(isDexAnalysis ? tokenData.symbol : resolvedTicker.toUpperCase());
     const exchangeName = isDexAnalysis ? escapeHtml(String(tokenData.dex || tokenData.chain || 'DEX').toUpperCase()) : 'Bybit';

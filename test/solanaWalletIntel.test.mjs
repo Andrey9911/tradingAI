@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { z } from 'zod';
 import { createContext, SourceTextModule, SyntheticModule } from 'node:vm';
 
 // Test the actual production modules without loading DB, Bybit, or external clients.
@@ -149,8 +150,7 @@ test('configured RPC retains existing query parameters and does not overwrite an
 });
 
 test('both AI routes return WAIT and UNKNOWN without calling the model on incomplete Solana input', async () => {
-  const chain = new Proxy(() => chain, { get: () => chain });
-  const { AIService } = await loadModule('../src/services/aiService.mjs', { zod: { z: chain } });
+  const { AIService } = await loadModule('../src/services/aiService.mjs', { zod: { z } });
   const ai = { chatWithModelFallback() { assert.fail('Unexpected model call'); } };
   for (const input of [
     { walletIntel: { holderCoverage: { status: 'UNKNOWN' } } },
@@ -232,9 +232,7 @@ test('indexed swaps need a tx id, exact mint and correct direction; actor remain
 });
 
 test('both model routes carry compact evidence, not full graphs or repeated facts', async () => {
-  const chain = new Proxy(() => chain, { get: () => chain });
-  const z = { ...chain, enum:chain, string:chain, object:chain, array:chain };
-  const { AIService } = await loadModule('../src/services/aiService.mjs', { zod:{ z } });
+  const { AIService } = await loadModule('../src/services/aiService.mjs', { zod: { z } });
   const wallet = { riskLevel:'MEDIUM', holderCoverage:{ status:'SAMPLED' },
     features:[{name:'holder_concentration', value:'MEDIUM', reason:'known', evidence:'RAW_MARKER'}],
     knowledgeGraph: { raw:'LARGE_GRAPH_MARKER',
