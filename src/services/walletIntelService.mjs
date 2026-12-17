@@ -5,7 +5,22 @@ import { GeckoOhlcvService } from './geckoOhlcvService.mjs';
 import { getTopTrades } from './topTradesService.mjs';
 
 const DEFAULT_TIMEOUT_MS = parseInt(process.env.WALLET_INTEL_TIMEOUT_MS || '8000', 10);
-const DEFAULT_SOLANA_RPC_URL = `${process.env.SOLANA_RPC_URL}?api-key=${process.env.SOLANA_RPC_KEY}` || 'https://api.mainnet-beta.solana.com';
+const PUBLIC_SOLANA_RPC_URL = 'https://api.mainnet-beta.solana.com';
+
+function defaultSolanaRpcUrl() {
+  const configured = process.env.SOLANA_RPC_URL?.trim();
+  if (!configured) return PUBLIC_SOLANA_RPC_URL;
+  const key = process.env.SOLANA_RPC_KEY?.trim();
+  if (!key) return configured;
+  try {
+    const url = new URL(configured);
+    if (!url.searchParams.has('api-key')) url.searchParams.set('api-key', key);
+    return url.toString();
+  } catch {
+    // Preserve a malformed configured endpoint as a configuration error.
+    return configured;
+  }
+}
 const DEFAULT_MAX_HOLDER_WALLETS = parseInt(process.env.WALLET_INTEL_MAX_HOLDER_WALLETS || '9', 10);
 const CLUSTER_TIME_WINDOW_MINUTES = parseFloat(process.env.WALLET_INTEL_CLUSTER_WINDOW_MINUTES || '3');
 const HIGH_SUPPLY_SHARE = parseFloat(process.env.WALLET_INTEL_HIGH_SUPPLY_SHARE || '5');
@@ -54,7 +69,38 @@ function median(values) {
 }
 
 function tokenAmount(row) {
-  return toNumber(row.uiAmount ?? row.uiAmountString ?? row.amount, 0);
+  if (row?.uiAmountString != null || row?.uiAmount != null) {
+    return toNumber(row.uiAmountString ?? row.uiAmount, 0);
+  }
+  const decimals = Number(row?.decimals);
+  return row?.amount != null && Number.isInteger(decimals) && decimals >= 0 && decimals <= 255
+    ? decimalToNumber(row.amount, decimals)
+    : 0;
+}
+
+function unknownSolanaIntel(reason, coverage = {}) {
+  return {
+    ...fallbackIntel(reason),
+    previousTokens: null,
+    previousRugpulls: null,
+    connectedWallets: null,
+    holderDistribution: {
+      topHolderPct: null,
+      top5Pct: null,
+      highSupplyWallets: null,
+      analyzedWallets: 0,
+    },
+    fundingCluster: { value: 'UNKNOWN', isClustered: null, source: '', wallets: [], reason },
+    transferPattern: { value: 'unknown', reason },
+    sniperBehavior: { value: 'UNKNOWN', reason },
+    holderCoverage: {
+      status: 'UNKNOWN',
+      sampledAccounts: 0,
+      resolvedAccounts: 0,
+      sampledOwners: 0,
+      ...coverage,
+    },
+  };
 }
 
 async function fetchJson(url, { timeoutMs = DEFAULT_TIMEOUT_MS, method = 'GET', body = null, headers = {} } = {}) {
@@ -427,7 +473,7 @@ export function buildKnowledgeGraph({ holderWallets = [], devWalletIntel = null,
 export class WalletIntelService {
   constructor({
     timeoutMs = DEFAULT_TIMEOUT_MS,
-    solanaRpcUrl = DEFAULT_SOLANA_RPC_URL,
+    solanaRpcUrl = defaultSolanaRpcUrl(),
     maxHolderWallets = DEFAULT_MAX_HOLDER_WALLETS,
     tonService = new TonService({ timeoutMs }),
   } = {}) {
@@ -497,7 +543,9 @@ export class WalletIntelService {
     } catch (err) {
       console.error(`⛔ analyzeToken error for ${token.symbol || shortAddress(token.address)}:`, err.message);
       if (onStatusUpdate) await onStatusUpdate(`⚠️ Wallet Intel ${token.symbol || shortAddress(token.address)}: ${err.message}`);
-      return fallbackIntel(`wallet intelligence unavailable: ${err.message}`);
+      return chain === 'sol' || chain === 'solana'
+        ? unknownSolanaIntel('Solana RPC недоступен; риск не оценён')
+        : fallbackIntel(`wallet intelligence unavailable: ${err.message}`);
     }
   }
 
@@ -849,115 +897,128 @@ export class WalletIntelService {
   //Анализ solana токенов
   async analyzeSolanaToken(token, onStatusUpdate = null) {
     const mint = token.address;
-    if (!mint) return fallbackIntel('token mint address missing');
+    if (!mint) return unknownSolanaIntel('Не указан mint токена Solana');
 
     const [largestAccounts, supply] = await Promise.all([
       this.getTokenLargestAccounts(mint),
       this.getTokenSupply(mint),
     ]);
+    const accounts = [...new Map(largestAccounts.filter(row => row?.address)
+      .map(row => [row.address, { tokenAccount: row.address, amount: tokenAmount(row) }])).values()]
+      .filter(row => row.amount > 0);
+    const sampledBalance = accounts.reduce((sum, row) => sum + row.amount, 0);
+    if (!(supply > 0) || !accounts.length || sampledBalance > supply * (1 + 1e-9)) {
+      return unknownSolanaIntel('Недостаточно данных о выпуске или балансах токена', {
+        sampledAccounts: accounts.length,
+      });
+    }
 
-    const holderRows = largestAccounts
-      .map(row => ({
-        tokenAccount: row.address,
-        amount: tokenAmount(row),
-        pct: supply > 0 ? tokenAmount(row) / supply * 100 : 0,
-      }))
-      .filter(row => row.tokenAccount && row.amount > 0);
+    // The Solana RPC returns token accounts, not unique wallet owners.
+    // Resolve the full RPC sample in one call before ranking or applying the 5% threshold.
+    const ownerAddresses = await this.getTokenAccountOwners(accounts.map(row => row.tokenAccount));
+    const byOwner = new Map();
+    let resolvedAccounts = 0;
+    accounts.forEach((row, index) => {
+      const wallet = ownerAddresses[index];
+      if (!wallet) return;
+      resolvedAccounts += 1;
+      const previous = byOwner.get(wallet);
+      if (!previous) {
+        byOwner.set(wallet, { ...row, wallet, largestAccountAmount: row.amount });
+      } else {
+        previous.amount += row.amount;
+        if (row.amount > previous.largestAccountAmount) {
+          previous.tokenAccount = row.tokenAccount;
+          previous.largestAccountAmount = row.amount;
+        }
+      }
+    });
+    const rankedOwners = [...byOwner.values()]
+      .map(({ largestAccountAmount, ...row }) => ({ ...row, pct: row.amount / supply * 100 }))
+      .sort((left, right) => right.amount - left.amount);
+    const coverage = {
+      sampledAccounts: accounts.length,
+      resolvedAccounts,
+      sampledOwners: rankedOwners.length,
+    };
+    if (resolvedAccounts < accounts.length) {
+      return unknownSolanaIntel('Не удалось подтвердить владельцев всех аккаунтов в выборке', {
+        ...coverage,
+        status: resolvedAccounts ? 'PARTIAL' : 'UNKNOWN',
+      });
+    }
 
+    const historyRows = await Promise.all(rankedOwners.slice(0, this.maxHolderWallets)
+      .map(async row => {
+        try {
+          const intel = await this.analyzeSolanaWallet(row.wallet, row.tokenAccount);
+          return { ...row, ...intel };
+        } catch (error) {
+          console.warn(`⚠️ Error analyzing holder ${shortAddress(row.wallet)}:`, error.message);
+          return row;
+        }
+      }));
+    const holderWallets = historyRows;
+    const analyzedWallets = historyRows.filter(row => row.txCountSample > 0).length;
+    const holderCoverage = {
+      ...coverage,
+      status: analyzedWallets === historyRows.length && analyzedWallets > 0 ? 'SAMPLED' : 'PARTIAL',
+    };
     const holderDistribution = {
-      topHolderPct: toNumber(holderRows[0]?.pct, 0),
-      top5Pct: holderRows.slice(0, 5).reduce((sum, row) => sum + row.pct, 0),
-      highSupplyWallets: holderRows.filter(row => row.pct >= HIGH_SUPPLY_SHARE).length,
-      analyzedWallets: Math.min(holderRows.length, this.maxHolderWallets),
+      topHolderPct: rankedOwners[0].pct,
+      top5Pct: rankedOwners.slice(0, 5).reduce((sum, row) => sum + row.pct, 0),
+      highSupplyWallets: rankedOwners.filter(row => row.pct >= HIGH_SUPPLY_SHARE).length,
+      analyzedWallets,
     };
 
-    const holderWalletsData = await Promise.all(
-      holderRows.slice(0, this.maxHolderWallets).map(async (row) => {
-        try {
-          const owner = await this.getTokenAccountOwner(row.tokenAccount);
-          if (!owner) return null;
-          const walletIntel = await this.analyzeSolanaWallet(owner, row.tokenAccount);
-          console.log('walletIntel', walletIntel);
-          console.log('owner', owner);
-
-          return { ...row, ...walletIntel, wallet: owner };
-        } catch (err) {
-          console.warn(`⚠️ Error analyzing holder ${shortAddress(row.tokenAccount)}:`, err.message);
-          return null;
-        }
-      })
-    );
-    const holderWallets = holderWalletsData.filter(Boolean);
-
-    //классификация
+    // Source hints do not establish who created the mint. Do not assign 'developer'
+    // or attribute current holders' historical tokens to an unverified creator.
     const behavior = classifyTokenBehavior(token);
     const highSupplyWallets = holderWallets.filter(wallet => wallet.pct >= HIGH_SUPPLY_SHARE);
-    const devWallet = firstString(token.devWallet, holderWallets[0]?.wallet);
-    const relatedWallets = unique([devWallet, ...highSupplyWallets.map(wallet => wallet.wallet)]);
-    let devWalletIntel = null;
-    if (devWallet) {
-      const existingHolder = holderWallets.find(w => w.wallet === devWallet);
-      if (existingHolder) {
-        devWalletIntel = existingHolder;
-      } else {
-        devWalletIntel = await this.analyzeSolanaWallet(devWallet);
-      }
-    }
-    const relatedHistories = await Promise.all(relatedWallets.map(wallet => this.fetchDevWalletHistory(wallet)));
     const fundingCluster = detectFundingCluster({ highSupplyWallets, behavior, token });
     const transferPattern = classifyTransferPattern({ highSupplyWallets, holderDistribution, behavior });
     const tokenCreatedAtSec = Date.now() / 1000 - toNumber(token.ageMinutes, 0) * 60;
     const sniperBehavior = detectSniperBehavior({ token, holderWallets, tokenCreatedAtSec });
-    const walletAgeDays = median([
-      devWalletIntel?.walletAgeDays,
-      ...highSupplyWallets.map(wallet => wallet.walletAgeDays),
-    ]);
-    const firstFundingSource = firstString(devWalletIntel?.fundingSource, highSupplyWallets[0]?.fundingSource, 'unknown');
-    const connectedWallets = this.countConnectedWallets(highSupplyWallets);
-    const previousTokens = relatedHistories.reduce((sum, history) => sum + history.previousTokens, 0);
-    const previousRugpulls = relatedHistories.reduce((sum, history) => sum + history.previousRugpulls, 0);
-    const riskLevel = this.classifyRisk({
-      fundingCluster,
-      previousRugpulls,
-      holderDistribution,
-      sniperBehavior,
-      behavior,
-      walletAgeDays,
-      connectedWallets,
-      transferPattern,
-    });
+    const walletAgeDays = median(highSupplyWallets.map(wallet => wallet.walletAgeDays));
+    const firstFundingSource = firstString(highSupplyWallets[0]?.fundingSource, 'unknown');
+    const connectedWallets = holderCoverage.status === 'SAMPLED'
+      ? this.countConnectedWallets(highSupplyWallets)
+      : null;
+    const previousTokens = null;
+    const previousRugpulls = null;
+    const riskLevel = holderCoverage.status === 'SAMPLED'
+      ? this.classifyRisk({
+        fundingCluster, previousRugpulls, holderDistribution, sniperBehavior,
+        behavior, walletAgeDays, connectedWallets, transferPattern,
+      })
+      : 'UNKNOWN';
 
-    const devTrust = previousRugpulls > 0 ? 'LOW' : (previousTokens > 0 ? 'MEDIUM' : 'UNKNOWN');
     const features = [
       {
         name: 'developer_trust',
-        value: devTrust,
-        confidence: 0.9,
-        reason: previousRugpulls > 0 ? `Developer has ${previousRugpulls} previous rugpulls` : (previousTokens > 0 ? `Developer created ${previousTokens} tokens` : 'No developer history found'),
+        value: 'UNKNOWN',
+        reason: 'Создатель mint не подтверждён',
         source: 'developerHistory'
       },
       {
         name: 'holder_concentration',
         value: holderDistribution.topHolderPct >= 20 || holderDistribution.top5Pct >= 45 ? 'HIGH' : 'LOW',
-        confidence: 0.95,
-        reason: `Top holder: ${holderDistribution.topHolderPct.toFixed(1)}%, Top 5: ${holderDistribution.top5Pct.toFixed(1)}%`,
+        reason: `Доли в выборке RPC: top-1 ${holderDistribution.topHolderPct.toFixed(1)}%, top-5 ${holderDistribution.top5Pct.toFixed(1)}%`,
         source: 'holderDistribution'
       },
-      fundingCluster,
-      sniperBehavior,
-      transferPattern
+      ...(holderCoverage.status === 'SAMPLED' ? [fundingCluster, sniperBehavior, transferPattern] : []),
     ];
 
     let aiPattern = null;
     try {
-      if (devWallet || highSupplyWallets.length > 0) {
-        const targetWallet = devWallet || highSupplyWallets[0].wallet;
-        const recentSigs = await this.getSignatures(targetWallet, 5);
-        if (recentSigs.length > 0) {
+      const recentWallet = holderWallets.find(wallet => wallet.txCountSample > 0);
+      if (recentWallet) {
+        const sampleSize = Math.min(recentWallet.txCountSample, 5);
+        if (sampleSize > 0) {
           aiPattern = {
             pattern: 'Active',
             riskLevel: 'MEDIUM',
-            reason: `Wallet has ${recentSigs.length} recent transactions`
+            reason: `Wallet has at least ${sampleSize} sampled transactions`
           };
           features.push({
             name: 'wallet_activity_score',
@@ -975,7 +1036,6 @@ export class WalletIntelService {
     //создание графов
     const knowledgeGraph = buildKnowledgeGraph({
       holderWallets,
-      devWalletIntel,
       tokenCreatedAtSec
     });
 
@@ -986,17 +1046,18 @@ export class WalletIntelService {
       previousTokens,
       previousRugpulls,
       realizedProfit: REALIZED_PROFIT_UNAVAILABLE,
-      sniperBehavior,
-      transferPattern,
-      fundingCluster: {
+      sniperBehavior: holderCoverage.status === 'SAMPLED' ? sniperBehavior : { value: 'UNKNOWN' },
+      transferPattern: holderCoverage.status === 'SAMPLED' ? transferPattern : { value: 'unknown' },
+      fundingCluster: holderCoverage.status === 'SAMPLED' ? {
         ...fundingCluster,
         source: fundingCluster.sourceWallet ? shortAddress(fundingCluster.sourceWallet) : '',
         wallets: fundingCluster.wallets.map(shortAddress),
-      },
+      } : { value: 'UNKNOWN', isClustered: null, source: '', wallets: [] },
       holderDistribution,
-      devWallet: devWallet ? shortAddress(devWallet) : '',
+      devWallet: '',
+      holderCoverage,
       riskLevel,
-      summary: this.buildSummary({
+      summary: holderCoverage.status !== 'SAMPLED' ? 'История части кошельков недоступна; риск не оценён' : this.buildSummary({
         fundingCluster,
         previousRugpulls,
         holderDistribution,
@@ -1010,7 +1071,16 @@ export class WalletIntelService {
   }
 
   async solanaRpc(method, params = []) {
-    const data = await fetchJson(this.solanaRpcUrl, {
+    let endpoint;
+    try {
+      endpoint = new URL(this.solanaRpcUrl);
+      if (endpoint.protocol !== 'https:' && endpoint.protocol !== 'http:') {
+        throw new Error('Invalid protocol');
+      }
+    } catch {
+      throw new Error('Некорректный адрес Solana RPC');
+    }
+    const data = await fetchJson(endpoint.toString(), {
       timeoutMs: this.timeoutMs,
       method: 'POST',
       body: {
@@ -1026,12 +1096,24 @@ export class WalletIntelService {
 
   async getTokenSupply(mint) {
     const result = await this.solanaRpc('getTokenSupply', [mint]);
-    return toNumber(result?.value?.uiAmount ?? result?.value?.uiAmountString ?? result?.value?.amount, 0);
+    return tokenAmount(result?.value);
   }
 
   async getTokenLargestAccounts(mint) {
     const result = await this.solanaRpc('getTokenLargestAccounts', [mint]);
     return Array.isArray(result?.value) ? result.value : [];
+  }
+
+  async getTokenAccountOwners(tokenAccounts) {
+    if (!tokenAccounts.length) return [];
+    const result = await this.solanaRpc('getMultipleAccounts', [
+      tokenAccounts,
+      { commitment: 'confirmed', encoding: 'jsonParsed' },
+    ]);
+    return tokenAccounts.map((_, index) => {
+      const account = result?.value?.[index];
+      return firstString(account?.data?.parsed?.info?.owner);
+    });
   }
 
   async getTokenAccountOwner(tokenAccount) {

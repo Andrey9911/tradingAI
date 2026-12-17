@@ -409,6 +409,16 @@ ${rawText.slice(0, 12000)}
     // Проверяем тип входных данных (Signal Analysis или Web3 Discovery)
     const isSignalAnalysis = Boolean(input && (input.ticker || input.description || input.market || input.technical_analysis));
 
+    const holderCoverage = (isSignalAnalysis ? input.onchain : input.walletIntel)?.holderCoverage;
+    if (holderCoverage && holderCoverage.status !== 'SAMPLED') {
+      const reason = 'Недостаточно on-chain данных о кошельках Solana; риск не оценён.';
+      return {
+        ...createFallbackAnalysis('UNKNOWN', reason),
+        riskLevel: 'UNKNOWN',
+        dataLimitations: [reason],
+      };
+    }
+
     let riskLevel = 'UNKNOWN';
     let features = [];
     let onchainBlock = 'нет on-chain данных (неподдерживаемая сеть или CEX актив)';
@@ -420,6 +430,7 @@ ${rawText.slice(0, 12000)}
         onchainBlock = JSON.stringify({
           riskLevel,
           features,
+          ...(holderCoverage ? { holderCoverage } : {}),
           ...(input.onchain.fundingCluster ? { fundingCluster: input.onchain.fundingCluster } : {}),
           ...(input.onchain.sniperBehavior ? { sniperBehavior: input.onchain.sniperBehavior } : {}),
           ...(input.onchain.transferPattern ? { transferPattern: input.onchain.transferPattern } : {}),
@@ -445,6 +456,7 @@ ${rawText.slice(0, 12000)}
         onchainBlock = JSON.stringify({
           riskLevel,
           features,
+          ...(holderCoverage ? { holderCoverage } : {}),
           ...(wi.fundingCluster ? { fundingCluster: wi.fundingCluster } : {}),
           ...(wi.sniperBehavior ? { sniperBehavior: wi.sniperBehavior } : {}),
           ...(wi.transferPattern ? { transferPattern: wi.transferPattern } : {}),
@@ -880,4 +892,3 @@ ${JSON.stringify(newsArray, null, 2)}
     return parsed;
   }
 }
-

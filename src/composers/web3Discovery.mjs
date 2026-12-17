@@ -48,6 +48,7 @@ function verdictTag(verdict) {
 }
 
 function riskTag(riskLevel) {
+  if (riskLevel === 'UNKNOWN') return 'UNKNOWN';
   if (riskLevel === 'LOW') return 'LOW';
   if (riskLevel === 'HIGH') return 'HIGH';
   return 'MEDIUM';
@@ -94,22 +95,23 @@ function formatWalletIntel(walletIntel) {
   const cluster = walletIntel.fundingCluster || {};
   const clusterText = cluster.isClustered
     ? `cluster YES (${escapeHtml(cluster.source || 'same funding')})`
-    : 'cluster no';
+    : (cluster.isClustered === false && (!walletIntel.holderCoverage
+      || walletIntel.holderCoverage.status === 'SAMPLED') ? 'cluster no' : 'cluster unknown');
 
   const sniperVal = extractFeatureValue(walletIntel.sniperBehavior, 'NONE');
   const patternVal = extractFeatureValue(walletIntel.transferPattern, 'unknown');
 
   return (
     `WalletIntel ${walletRiskTag(walletIntel.riskLevel)} | ${clusterText}\n` +
-    `Age ${formatOptionalNumber(walletIntel.walletAgeDays, 'd')} | fund ${escapeHtml(walletIntel.firstFundingSource || 'unknown')} | connected ${walletIntel.connectedWallets || 0} | rugpulls ${walletIntel.previousRugpulls || 0}/${walletIntel.previousTokens || 0}\n` +
-    `Dev ${escapeHtml(walletIntel.devWallet || '—')} | top holder ${toFixedSafe(distribution.topHolderPct)}% | high supply ${distribution.highSupplyWallets || 0}\n` +
-    `Sniper ${escapeHtml(sniperVal)} | ${escapeHtml(patternVal)} | PnL ${escapeHtml(walletIntel.realizedProfit || '—')} | top5 ${toFixedSafe(distribution.top5Pct)}%\n` +
+    `Age ${formatOptionalNumber(walletIntel.walletAgeDays, 'd')} | fund ${escapeHtml(walletIntel.firstFundingSource || 'unknown')} | connected ${formatOptionalNumber(walletIntel.connectedWallets)} | rugpulls ${formatOptionalNumber(walletIntel.previousRugpulls)}/${formatOptionalNumber(walletIntel.previousTokens)}\n` +
+    `Dev ${escapeHtml(walletIntel.devWallet || '—')} | top holder ${formatOptionalPercent(distribution.topHolderPct)} | high supply ${formatOptionalNumber(distribution.highSupplyWallets)}\n` +
+    `Sniper ${escapeHtml(sniperVal)} | ${escapeHtml(patternVal)} | PnL ${escapeHtml(walletIntel.realizedProfit || '—')} | top5 ${formatOptionalPercent(distribution.top5Pct)}\n` +
     `<i>${escapeHtml(walletIntel.summary || 'wallet intelligence unavailable')}</i>\n`
   );
 }
 
-function toFixedSafe(value, digits = 1) {
-  return Number.isFinite(value) ? value.toFixed(digits) : '0.0';
+function formatOptionalPercent(value) {
+  return Number.isFinite(value) ? `${value.toFixed(1)}%` : '—';
 }
 
 function compactReason(reason) {
