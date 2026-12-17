@@ -27,9 +27,9 @@ const walletDeps = {
   './aiService.mjs': { AIService: class {} },
   './bybitService.mjs': { getLiquidityLine() {} },
   './geckoOhlcvService.mjs': { GeckoOhlcvService: class {} },
-  './topTradesService.mjs': { getTopTrades() {} },
+  './topTradesService.mjs': { getTopTrades() {}, normalizeIndexedSwap() {} },
 };
-const { WalletIntelService } = await loadModule('../src/services/walletIntelService.mjs', walletDeps);
+const { WalletIntelService, buildKnowledgeGraph, detectFundingCluster, parseSystemFunding, classifyTransferPattern } = await loadModule('../src/services/walletIntelService.mjs', walletDeps);
 
 function fixture({ rows, owners, supply = 100, historyMissing = [] }) {
   const service = new WalletIntelService({ maxHolderWallets: 9 });
@@ -160,5 +160,104 @@ test('both AI routes return WAIT and UNKNOWN without calling the model on incomp
     assert.equal(result.verdict, 'ЖДАТЬ');
     assert.equal(result.riskLevel, 'UNKNOWN');
     assert.ok(result.dataLimitations.length > 0);
+  }
+});
+
+
+test('real Solana native funding keeps transaction evidence; balance changes and failed instructions do not', () => {
+  const instruction = { program: 'system', parsed: { type: 'transfer',
+    info: { source: 'Source', destination: 'Target', lamports: 100 } } };
+  const good = { blockTime: 123, transaction: { signatures: ['sig'], message: { instructions: [] } },
+    meta: { err:null, innerInstructions: [{ instructions:[instruction] }] } };
+  assert.equal(parseSystemFunding(good, 'Target').txId, 'sig');
+  assert.equal(parseSystemFunding(good, 'Target').from, 'Source');
+  assert.equal(parseSystemFunding({ ...good, meta: { ...good.meta, err:'Failed' } }, 'Target'), null);
+  assert.equal(parseSystemFunding({ ...good, meta: { err:null, preBalances:[1,8], postBalances:[8,1] } }, 'Target'), null);
+  const wrong = { ...instruction, parsed: { ...instruction.parsed, type:'createAccount' } };
+  assert.equal(parseSystemFunding({ ...good, meta: { err:null, innerInstructions:[{instructions:[wrong]}] } }, 'Target'), null);
+});
+
+const funding = (wallet, from, atSec) => ({ wallet, pct: 7,
+  fundingEvidence: { kind:'native_transfer', provider:'test', txId:'tx-'+wallet, from, to:wallet, atSec } });
+test('funding cluster deduplicates addresses and excludes late wallets and unrelated funders', () => {
+  const a = funding('A', 'X', 1000);
+  const b = funding('B', 'X', 1040);
+  const late = funding('C', 'X', 1900);
+  const other = funding('D', 'Y', 1010);
+  const result = detectFundingCluster({ highSupplyWallets:[a,a,b,late,other] });
+  assert.equal(result.value, 'SHARED_SOURCE');
+  assert.deepEqual([...result.wallets], ['A','B']);
+  assert.equal(detectFundingCluster({ highSupplyWallets:[a,a,other] }).isClustered, null);
+  const pattern = classifyTransferPattern({ behavior: 'sell_pressure', highSupplyWallets:[a,other],
+    holderDistribution:{topHolderPct: 7,top5Pct:14} });
+  assert.equal(pattern.value, 'sell_pressure');
+});
+
+const swap = (txId, atSec, actor) => ({ kind:'indexed_swap', provider:'geckoterminal', side:'buy',
+  actorRole:'transaction_sender', txId, atSec, actor });
+test('graph contains funder nodes and keeps direct transfer, common source and timing separate', () => {
+  const graph = buildKnowledgeGraph({ tokenCreatedAtSec:1000, holderWallets: [
+    { ...funding('A','External',1000), earlySwap:swap('buy-a',1010,'A') },
+    { ...funding('B','External',1020), earlySwap:swap('buy-b',1019,'B') },
+    { wallet:'C', earlySwap:swap('before',999,'C') },
+    { wallet:'D', entryEvidence:{ kind:'token_transfer', txId:'airdrop', atSec:1015 } },
+    { wallet:'E', entryEvidence:{ kind:'account_activity', txId:'account-init', atSec:1016 } },
+    { ...funding('F','Different',1000), earlySwap:swap('buy-b',1019) },
+  ] });
+  assert.ok(graph.edges.every(e => graph.nodes.some(n => n.address === e.source)
+    && graph.nodes.some(n => n.address === e.target)));
+  assert.ok(graph.nodes.find(n => n.address === 'External').roles.includes('funding_source'));
+  assert.equal(graph.edges.filter(e => e.type === 'native_transfer').length, 3);
+  assert.equal(graph.edges.filter(e => e.type === 'shared_funding_source').length, 2);
+  assert.ok(graph.edges.filter(e => e.type === 'shared_funding_source').every(e => e.evidence.inferenceOnly));
+  assert.ok(!graph.edges.some(e => e.source === 'B' && e.target === 'F' && e.type === 'synchronous_entry'));
+  assert.ok(['C','D','E'].every(address => !graph.nodes.find(n => n.address === address).roles.includes('early_swap_sender')));
+  const coincidence = graph.edges.find(e => e.type === 'synchronous_entry');
+  assert.deepEqual([...coincidence.evidence.txIds], ['buy-a','buy-b']);
+  assert.equal(coincidence.evidence.inferenceOnly, true);
+});
+
+test('indexed swaps need a tx id, exact mint and correct direction; actor remains a sender', async () => {
+  const { normalizeIndexedSwap } = await loadModule('../src/services/topTradesService.mjs');
+  const row = { kind:'buy', from_token_address:'USDC', to_token_address:'MiNt',
+    tx_hash:'hash', tx_from_address:'Sender', block_timestamp:'2026-12-16T10:00:00Z' };
+  const event = normalizeIndexedSwap(row,'solana','MiNt');
+  assert.equal(event.kind,'indexed_swap');
+  assert.equal(event.actorRole,'transaction_sender');
+  assert.equal(event.actor,'Sender');
+  assert.equal(normalizeIndexedSwap(row,'solana','mint'),null);
+  assert.equal(normalizeIndexedSwap({...row,kind:'sell'},'solana','MiNt'),null);
+  assert.equal(normalizeIndexedSwap({...row,tx_hash:null},'solana','MiNt'),null);
+  assert.equal(normalizeIndexedSwap({...row,from_token_address:null},'solana','MiNt'),null);
+});
+
+test('both model routes carry compact evidence, not full graphs or repeated facts', async () => {
+  const chain = new Proxy(() => chain, { get: () => chain });
+  const z = { ...chain, enum:chain, string:chain, object:chain, array:chain };
+  const { AIService } = await loadModule('../src/services/aiService.mjs', { zod:{ z } });
+  const wallet = { riskLevel:'MEDIUM', holderCoverage:{ status:'SAMPLED' },
+    features:[{name:'holder_concentration', value:'MEDIUM', reason:'known', evidence:'RAW_MARKER'}],
+    knowledgeGraph: { raw:'LARGE_GRAPH_MARKER',
+      nodes:Array.from({length:25}, (_,i)=>({ address:'Wallet-'+i, activityEvidence:{
+        kind:'account_activity',provider:'solana_rpc',txId:'account-'+i,atSec:1009 } })),
+      edges:[{source:'A',target:'B', evidence:{kind:'native_transfer',txId:'fund-123',atSec:1010}}],
+    },
+  };
+  const event = { ...swap('swap-123',1020), actor:'Wallet-0' };
+  let prompt = '';
+  const fake = { async chatWithModelFallback(opts) {
+    prompt=opts.messages[0].content;
+    return { choices:[{message:{content:'insufficient result'}}] };
+  } };
+  for (const input of [
+    { walletIntel:wallet, topTrades:[{evidence:event}], technicalAnalysis:{ trend:'ta-marker' } },
+    { ticker:'TEST', onchain:{...wallet, topRecentTrades:[{evidence:event}]} },
+  ]) {
+    await AIService.prototype.evaluateDiscoveredToken.call(fake,input);
+    assert.match(prompt,/fund-123/);
+    assert.match(prompt,/swap-123/);
+    assert.match(prompt,/"account_activity":25/);
+    assert.doesNotMatch(prompt,/account-24|RAW_MARKER|LARGE_GRAPH_MARKER/);
+    if (!input.ticker) assert.match(prompt,/ta-marker/);
   }
 });

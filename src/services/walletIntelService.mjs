@@ -2,7 +2,7 @@ import { TonService } from './tonService.mjs';
 import { AIService } from './aiService.mjs';
 import { getLiquidityLine } from './bybitService.mjs';
 import { GeckoOhlcvService } from './geckoOhlcvService.mjs';
-import { getTopTrades } from './topTradesService.mjs';
+import { getTopTrades, normalizeIndexedSwap } from './topTradesService.mjs';
 
 const DEFAULT_TIMEOUT_MS = parseInt(process.env.WALLET_INTEL_TIMEOUT_MS || '8000', 10);
 const PUBLIC_SOLANA_RPC_URL = 'https://api.mainnet-beta.solana.com';
@@ -125,45 +125,27 @@ async function fetchJson(url, { timeoutMs = DEFAULT_TIMEOUT_MS, method = 'GET', 
   }
 }
 
-function parseSystemFunding(tx, wallet) {
+export function parseSystemFunding(tx, wallet) {
   const target = compactAddress(wallet);
-  const instructions = tx?.transaction?.message?.instructions || [];
-  for (const instruction of instructions) {
-    const parsed = instruction?.parsed;
-    const info = parsed?.info || {};
-    const type = String(parsed?.type || '').toLowerCase();
-    if ((type === 'transfer' || type === 'transferchecked') && compactAddress(info.destination) === target) {
-      return firstString(info.source, info.authority, info.multisigAuthority);
-    }
-    if (type === 'createaccount' && compactAddress(info.newAccount) === target) {
-      return firstString(info.source, info.funder);
-    }
-  }
-
-  const balancesBefore = tx?.meta?.preBalances || [];
-  const balancesAfter = tx?.meta?.postBalances || [];
-  const accountKeys = tx?.transaction?.message?.accountKeys || [];
-  const targetIndex = accountKeys.findIndex(key => {
-    const pubkey = typeof key === 'string' ? key : (key.pubkey?.toString?.() || String(key.pubkey || key));
-    return compactAddress(pubkey) === target;
+  const signature = tx?.transaction?.signatures?.[0];
+  if (!target || typeof signature !== 'string' || !signature
+      || tx?.meta?.err !== null || !Number.isFinite(tx.blockTime) || tx.blockTime <= 0) return null;
+  const outer = tx.transaction.message?.instructions ?? [];
+  const inner = (tx.meta.innerInstructions ?? []).flatMap(group => group.instructions ?? []);
+  const matching = [...outer, ...inner].filter(instruction => {
+    const { type, info } = instruction?.parsed ?? {};
+    return instruction?.program === 'system' && ['transfer', 'transferWithSeed'].includes(type)
+      && compactAddress(info?.destination) === target
+      && compactAddress(info?.source) && compactAddress(info?.source) !== target
+      && Number.isFinite(Number(info?.lamports)) && Number(info.lamports) > 0;
   });
-  if (targetIndex < 0 || !Number.isFinite(balancesBefore[targetIndex]) || !Number.isFinite(balancesAfter[targetIndex])) return '';
-  if (balancesAfter[targetIndex] <= balancesBefore[targetIndex]) return '';
-
-  let source = '';
-  let largestDebit = 0;
-  accountKeys.forEach((key, index) => {
-    const pubkey = typeof key === 'string' ? key : (key.pubkey?.toString?.() || String(key.pubkey || key));
-    const before = balancesBefore[index];
-    const after = balancesAfter[index];
-    if (!Number.isFinite(before) || !Number.isFinite(after)) return;
-    const debit = before - after;
-    if (debit > largestDebit) {
-      largestDebit = debit;
-      source = compactAddress(pubkey);
-    }
-  });
-  return source === target ? '' : source;
+  const sources = unique(matching.map(item => compactAddress(item.parsed.info.source)));
+  // More than one sender in the transaction cannot be summarized as one funding source.
+  if (sources.length !== 1) return null;
+  return {
+    kind: 'native_transfer', provider: 'solana_rpc', txId: signature,
+    from: sources[0], to: target, atSec: tx.blockTime,
+  };
 }
 
 function decimalToNumber(rawValue, decimals = 18) {
@@ -186,7 +168,11 @@ async function getContractDeployer(contractAddress, explorerApiUrl, apiKey = '')
     const url = `${explorerApiUrl}?module=account&action=txlist&address=${contractAddress}&startblock=0&endblock=99999999&page=1&offset=1&sort=asc${apiKeyParam}`;
     const data = await fetchJson(url);
     if (data?.status === '1' && Array.isArray(data?.result) && data?.result.length > 0) {
-      return data.result[0].from || '';
+      const row = data.result[0];
+      const success = (row.isError === '0' || row.txreceipt_status === '1')
+        && row.isError !== '1' && row.txreceipt_status !== '0';
+      if (success && compactAddress(row.contractAddress).toLowerCase() === contractAddress.toLowerCase()
+          && compactAddress(row.hash)) return compactAddress(row.from).toLowerCase();
     }
   } catch (err) {
     console.warn(`⚠️ Error getting contract deployer for ${contractAddress}:`, err.message);
@@ -203,17 +189,23 @@ async function getFundingSource(wallet, explorerApiUrl, apiKey = '') {
     const url = `${explorerApiUrl}?module=account&action=txlist&address=${wallet}&startblock=0&endblock=99999999&page=1&offset=10&sort=asc${apiKeyParam}`;
     const data = await fetchJson(url);
     if (data?.status === '1' && Array.isArray(data?.result)) {
-      const firstTx = data.result.find(tx => 
-        tx.to && tx.to.toLowerCase() === wallet.toLowerCase() && 
-        tx.from && tx.from.toLowerCase() !== wallet.toLowerCase() &&
-        tx.isError !== '1'
-      );
+      const target = wallet.toLowerCase();
+      const firstTx = data.result.find(tx => {
+        const from = compactAddress(tx.from).toLowerCase();
+        const positiveValue = typeof tx.value === 'string' && /^\d+$/.test(tx.value) && BigInt(tx.value) > 0n;
+        const success = (tx.isError === '0' || tx.txreceipt_status === '1')
+          && tx.isError !== '1' && tx.txreceipt_status !== '0';
+        return compactAddress(tx.to).toLowerCase() === target && from && from !== target
+          && positiveValue && success && compactAddress(tx.hash) && Number(tx.timeStamp) > 0;
+      });
       if (firstTx) {
         const timeStamp = parseInt(firstTx.timeStamp, 10);
         return {
-          fundingSource: firstTx.from,
+          fundingSource: firstTx.from.toLowerCase(),
           fundedAtSec: timeStamp,
-          walletAgeDays: daysSince(timeStamp)
+          walletAgeDays: daysSince(timeStamp),
+          fundingEvidence: { kind: 'native_transfer', provider: 'blockscout',
+            from: firstTx.from.toLowerCase(), to: target, txId: firstTx.hash, atSec: timeStamp }
         };
       }
     }
@@ -232,83 +224,67 @@ function classifyTokenBehavior(token) {
 }
 
 
-function classifyTransferPattern({ highSupplyWallets, holderDistribution, behavior }) {
-  const clustered = highSupplyWallets.filter(wallet => wallet.fundingSource).length >= 2;
-  let pattern = 'balanced';
-  if (clustered && behavior === 'sell_pressure') pattern = 'clustered_sells';
-  else if (holderDistribution.topHolderPct >= 20 || holderDistribution.top5Pct >= 45) pattern = 'whale_concentrated';
-  else if (behavior === 'sell_pressure') pattern = 'sell_pressure';
-  else if (behavior === 'buy_pressure') pattern = 'accumulation';
+export function classifyTransferPattern({ holderDistribution, behavior }) {
+  const value = holderDistribution.topHolderPct >= 20 || holderDistribution.top5Pct >= 45
+    ? 'whale_concentrated' : behavior;
   return {
-    name: 'transfer_pattern_score',
-    value: pattern,
-    confidence: 0.85,
-    reason: `Based on holder distribution and ${behavior}`,
-    source: 'transferClassification'
+    name: 'transfer_pattern_score', value,
+    reason: 'Концентрация и поток по пулу; продажи отдельных кошельков не установлены',
+    source: 'poolFlowAndBalances',
   };
 }
 
-function detectSniperBehavior({ token, holderWallets, tokenCreatedAtSec }) {
-  const earlyEntries = holderWallets
-    .map(wallet => wallet.enteredTokenAtSec)
-    .filter(Number.isFinite)
-    .filter(entry => Number.isFinite(tokenCreatedAtSec) && entry >= tokenCreatedAtSec && entry - tokenCreatedAtSec <= 180);
-  
-  let val = 'NONE';
-  if (earlyEntries.length >= 2) val = 'STRONG';
-  else if (earlyEntries.length === 1 || toNumber(token.ageMinutes, 0) <= 15 && toNumber(token.buys24h, 0) > 50) val = 'POSSIBLE';
-  
+function isIndexedSwap(event) {
+  return event?.kind === 'indexed_swap' && Boolean(event.txId)
+    && Number.isFinite(event.atSec) && event.atSec > 0;
+}
+
+function detectSniperBehavior({ holderWallets, tokenCreatedAtSec }) {
+  const early = holderWallets.filter(wallet => {
+    const swap = wallet.earlySwap;
+    return isIndexedSwap(swap) && swap.actor === wallet.wallet && swap.side === 'buy' && Number.isFinite(tokenCreatedAtSec)
+      && swap.atSec >= tokenCreatedAtSec && swap.atSec - tokenCreatedAtSec <= 180;
+  });
+  const observed = unique(early.map(wallet => wallet.wallet)).length;
   return {
     name: 'sniper_probability',
-    value: val,
-    confidence: val === 'STRONG' ? 0.9 : 0.7,
-    reason: val === 'STRONG' ? `${earlyEntries.length} early entries found within 3 minutes` : (val === 'POSSIBLE' ? 'New token with high volume or single early entry' : 'No suspicious early entries'),
-    source: 'sniperDetection'
+    value: observed ? 'EARLY_SWAPS_OBSERVED' : 'UNKNOWN',
+    reason: observed
+      ? 'Индексатор видит ранние покупки; адрес отправителя не доказывает контроль или прибыль'
+      : 'Подтверждённых ранних покупок в имеющейся выборке нет',
+    source: 'indexedTrades',
+    observed,
   };
 }
 
-function detectFundingCluster({ highSupplyWallets, behavior, token }) {
-  const groups = new Map();
+export function detectFundingCluster({ highSupplyWallets }) {
+  const bySource = new Map();
   for (const wallet of highSupplyWallets) {
-    if (!wallet.fundingSource || !Number.isFinite(wallet.fundedAtSec)) continue;
-    const key = `${wallet.fundingSource}:${behavior}`;
-    const group = groups.get(key) || [];
-    group.push(wallet);
-    groups.set(key, group);
+    const evidence = wallet.fundingEvidence;
+    if (evidence?.kind !== 'native_transfer' || evidence.to !== wallet.wallet
+        || !evidence.txId || !evidence.from || !Number.isFinite(evidence.atSec)) continue;
+    const distinct = bySource.get(evidence.from) ?? new Map();
+    const prev = distinct.get(wallet.wallet);
+    if (!prev || evidence.atSec < prev.atSec) distinct.set(wallet.wallet, evidence);
+    bySource.set(evidence.from, distinct);
   }
 
-  const coordinatedSells = toNumber(token.sells24h, 0) >= Math.max(5, toNumber(token.buys24h, 0) * 0.8);
-  for (const [key, group] of groups.entries()) {
-    if (group.length < 2) continue;
-    const sorted = group.sort((a, b) => a.fundedAtSec - b.fundedAtSec);
-    for (let i = 0; i < sorted.length - 1; i += 1) {
-      const a = sorted[i];
-      const b = sorted[i + 1];
-      if (minutesBetween(a.fundedAtSec, b.fundedAtSec) <= CLUSTER_TIME_WINDOW_MINUTES && coordinatedSells) {
-        const [source] = key.split(':');
-        return {
-          name: 'funding_cluster_score',
-          value: 'DETECTED',
-          confidence: 0.9,
-          reason: `same funding ±${CLUSTER_TIME_WINDOW_MINUTES}m + coordinated sells`,
-          source: 'fundingAnalysis',
-          isClustered: true,
-          sourceWallet: source,
-          wallets: unique(group.map(wallet => wallet.wallet)).slice(0, 5),
-        };
-      }
-    }
+  let best = [];
+  for (const distinct of bySource.values()) {
+    const events = [...distinct.values()].sort((a, b) => a.atSec - b.atSec);
+    let left = 0;
+    events.forEach((event, right) => {
+      while (minutesBetween(events[left].atSec, event.atSec) > CLUSTER_TIME_WINDOW_MINUTES && left < right) left++;
+      if (right - left + 1 > best.length && right > left) best = events.slice(left, right + 1);
+    });
   }
-
+  const isClustered = best.length >= 2;
   return {
-    name: 'funding_cluster_score',
-    value: 'NONE',
-    confidence: 0.8,
-    reason: coordinatedSells ? 'sell pressure without matched funding cluster' : 'no coordinated funding/sell cluster',
-    source: 'fundingAnalysis',
-    isClustered: false,
-    sourceWallet: '',
-    wallets: [],
+    name: 'funding_cluster_score', value: isClustered ? 'SHARED_SOURCE' : 'UNKNOWN',
+    reason: isClustered ? 'Общий наблюдаемый источник; координация продаж и общий контроль не установлены'
+      : 'Общий источник не подтверждён по доступным пополнениям',
+    source: 'fundingAnalysis', isClustered: isClustered ? true : null, sourceWallet: best[0]?.from ?? '',
+    wallets: best.map(event => event.to), evidence: best,
   };
 }
 
@@ -372,102 +348,80 @@ function fallbackIntel(reason) {
  * @returns {KnowledgeGraph}
  */
 export function buildKnowledgeGraph({ holderWallets = [], devWalletIntel = null, tokenCreatedAtSec = null }) {
-  const nodesMap = new Map();
-
-  const addNode = (walletInfo, isDev = false) => {
-    if (!walletInfo || !walletInfo.wallet) return;
-    const address = walletInfo.wallet;
-
-    const existing = nodesMap.get(address) || {
-      address,
-      shortAddress: shortAddress(address),
-      roles: [],
-      pct: walletInfo.pct || 0,
-      fundingSource: walletInfo.fundingSource || undefined,
-      enteredTokenAtSec: walletInfo.enteredTokenAtSec,
-      walletAgeDays: walletInfo.walletAgeDays
-    };
-
-    if (isDev && !existing.roles.includes('developer')) {
-      existing.roles.push('developer');
-    }
-
-    if (walletInfo.enteredTokenAtSec && tokenCreatedAtSec && (walletInfo.enteredTokenAtSec - tokenCreatedAtSec <= 180)) {
-      if (!existing.roles.includes('sniper')) existing.roles.push('sniper');
-    }
-
-    if (existing.roles.length === 0) {
-      existing.roles.push('holder');
-    }
-
-    nodesMap.set(address, existing);
-  };
-
-  if (devWalletIntel) {
-    addNode(devWalletIntel, true);
-  }
-
-  for (const hw of holderWallets) {
-    addNode(hw, devWalletIntel && hw.wallet === devWalletIntel.wallet);
-  }
-
-  const nodes = Array.from(nodesMap.values());
+  const nodes = new Map();
   const edges = [];
-
-  // Оптимизация: группировка по fundingSource
   const fundingGroups = new Map();
-  for (const node of nodes) {
-    if (node.fundingSource) {
-      const group = fundingGroups.get(node.fundingSource) || [];
-      group.push(node);
-      fundingGroups.set(node.fundingSource, group);
+  const buyers = [];
+  const putNode = (address, role, data = {}) => {
+    if (!address) return;
+    const node = nodes.get(address) ?? { address, shortAddress: shortAddress(address), roles: [], pct: 0 };
+    if (!node.roles.includes(role)) node.roles.push(role);
+    Object.assign(node, data);
+    nodes.set(address, node);
+  };
+  if (devWalletIntel?.wallet) putNode(devWalletIntel.wallet, 'developer');
+  for (const wallet of holderWallets) {
+    const address = wallet.wallet;
+    if (!address || nodes.get(address)?.roles.includes('holder')) continue;
+    const activity = wallet.entryEvidence;
+    const earlySwap = wallet.earlySwap?.actor === address ? wallet.earlySwap : null;
+    const funding = wallet.fundingEvidence;
+    putNode(address, 'holder', {
+      pct: wallet.pct ?? 0,
+      ...(Number.isFinite(wallet.walletAgeDays) ? { walletAgeDays: wallet.walletAgeDays } : {}),
+      ...(activity ? { activityEvidence: activity } : {}),
+      ...(isIndexedSwap(earlySwap) ? { swapEvidence: earlySwap } : {}),
+    });
+
+    if (isIndexedSwap(earlySwap) && earlySwap.side === 'buy' && Number.isFinite(tokenCreatedAtSec)
+        && earlySwap.atSec >= tokenCreatedAtSec && earlySwap.atSec - tokenCreatedAtSec <= 180) {
+      putNode(address, 'early_swap_sender');
+      buyers.push({ address, evidence: earlySwap });
+    }
+    if (funding?.kind !== 'native_transfer' || funding.to !== address
+        || !funding.from || funding.from === address || !funding.txId
+        || !Number.isFinite(funding.atSec)) continue;
+    putNode(funding.from, 'funding_source');
+    edges.push({
+      source: funding.from, target: address,
+      type: funding.from === devWalletIntel?.wallet ? 'dev_transfer' : 'native_transfer',
+      evidence: funding,
+    });
+    const events = fundingGroups.get(funding.from) ?? [];
+    events.push(funding);
+    fundingGroups.set(funding.from, events);
+  }
+
+  // Same source and similar time is evidence of a relationship, not common control.
+  for (const [source, events] of fundingGroups) {
+    const result = detectFundingCluster({ highSupplyWallets: events.map(event => ({
+      wallet: event.to, fundingEvidence: event,
+    })) });
+    for (const event of result.evidence) {
+      edges.push({
+        source, target: event.to, type: 'shared_funding_source',
+        evidence: { kind: 'shared_source', txId: event.txId, atSec: event.atSec,
+          inferenceOnly: true },
+      });
     }
   }
 
-  // Генерация ребер (shared_funding_source, dev_transfer)
-  for (const [sourceAddr, targets] of fundingGroups.entries()) {
-    for (const targetNode of targets) {
-      // Связь от devWallet
-      if (devWalletIntel && sourceAddr === devWalletIntel.wallet && targetNode.address !== devWalletIntel.wallet) {
-        edges.push({
-          source: sourceAddr,
-          target: targetNode.address,
-          type: 'dev_transfer'
-        });
-      }
-      
-      // Общий источник финансирования
-      if (targetNode.address !== sourceAddr) {
-        edges.push({
-          source: sourceAddr,
-          target: targetNode.address,
-          type: 'shared_funding_source'
-        });
-      }
+  buyers.sort((a, b) => a.evidence.atSec - b.evidence.atSec);
+  for (let i = 0; i < buyers.length; i++) {
+    for (let j = i + 1; j < buyers.length; j++) {
+      const a = buyers[i], b = buyers[j];
+      const difference = b.evidence.atSec - a.evidence.atSec;
+      if (difference > 15) break;
+      if (a.evidence.txId === b.evidence.txId) continue;
+      edges.push({
+        source: a.address, target: b.address, type: 'synchronous_entry',
+        metadata: { timeDifferenceSec: difference },
+        evidence: { kind: 'time_coincidence', txIds: [a.evidence.txId, b.evidence.txId],
+          atSec: b.evidence.atSec, inferenceOnly: true },
+      });
     }
   }
-
-  // Генерация ребер (synchronous_entry)
-  const timedNodes = nodes.filter(n => typeof n.enteredTokenAtSec === 'number')
-                          .sort((a, b) => a.enteredTokenAtSec - b.enteredTokenAtSec);
-
-  for (let i = 0; i < timedNodes.length; i++) {
-    for (let j = i + 1; j < timedNodes.length; j++) {
-      const diff = Math.abs(timedNodes[j].enteredTokenAtSec - timedNodes[i].enteredTokenAtSec);
-      if (diff <= 15) {
-        edges.push({
-          source: timedNodes[i].address,
-          target: timedNodes[j].address,
-          type: 'synchronous_entry',
-          metadata: { timeDifferenceSec: diff }
-        });
-      } else {
-        break; // Так как массив отсортирован, дальше разница будет только расти
-      }
-    }
-  }
-
-  return { nodes, edges };
+  return { nodes: [...nodes.values()], edges };
 }
 
 export class WalletIntelService {
@@ -595,11 +549,11 @@ export class WalletIntelService {
           const dexscreenerData = await fetchJson(dexscreenerUrl, { timeoutMs: this.timeoutMs });
           const pairs = dexscreenerData?.pairs || [];
           
-          // Ищем пулы на базе Arbitrum/Robinhood, где quoteToken.symbol = 'WETH'
-          const pair = pairs.find(p => 
-            (String(p.chainId).toLowerCase() === 'arbitrum' || String(p.chainId).toLowerCase() === 'robinhood') && 
-            p.quoteToken?.symbol === 'WETH'
-          ) || pairs[0];
+          // Never combine Robinhood holder data with a pool on another chain.
+          const matchingPools = pairs.filter(p =>
+            ['robinhood', 'robinhood-chain', 'rh-evm'].includes(String(p.chainId).toLowerCase())
+            && compactAddress(p.baseToken?.address).toLowerCase() === tokenAddress.toLowerCase());
+          const pair = matchingPools.find(p => p.quoteToken?.symbol === 'WETH') ?? matchingPools[0];
 
           if (!pair) {
             throw new Error('No pairs found on DexScreener');
@@ -661,7 +615,7 @@ export class WalletIntelService {
 
       // Блок 2: История сделок и снайперы (GeckoTerminal API -> Fallback to Blockscout tokentx)
       (async () => {
-        const earliestBuyTimeByWallet = new Map();
+        const observedActivityByWallet = new Map();
         try {
           if (onStatusUpdate) await onStatusUpdate('🕵️ Robinhood Intel [2/3]: Запрос истории торгов (GeckoTerminal)...');
           const geckoUrl = `https://api.geckoterminal.com/api/v2/networks/robinhood/tokens/${tokenAddress}/trades`;
@@ -669,19 +623,11 @@ export class WalletIntelService {
           try {
             const response = await fetchJson(geckoUrl, { timeoutMs: this.timeoutMs });
             const trades = response?.data || [];
-            for (let i = trades.length - 1; i >= 0; i -= 1) {
-              const trade = trades[i];
-              const attributes = trade?.attributes || {};
-              const kind = attributes.kind;
-              const wallet = compactAddress(attributes.tx_from_address);
-              const timestampStr = attributes.block_timestamp;
-              if (kind === 'buy' && wallet && timestampStr) {
-                const timeSec = Math.round(new Date(timestampStr).getTime() / 1000);
-                const walletLower = wallet.toLowerCase();
-                if (!earliestBuyTimeByWallet.has(walletLower)) {
-                  earliestBuyTimeByWallet.set(walletLower, timeSec);
-                }
-              }
+            for (const trade of trades) {
+              const evidence = normalizeIndexedSwap(trade?.attributes, 'robinhood', tokenAddress);
+              if (!evidence || evidence.side !== 'buy') continue;
+              const prior = observedActivityByWallet.get(evidence.actor);
+              if (!prior || evidence.atSec < prior.atSec) observedActivityByWallet.set(evidence.actor, evidence);
             }
           } catch (geckoErr) {
             console.warn(`⚠️ GeckoTerminal trades failed (${geckoErr.message}), falling back to Blockscout tokentx...`);
@@ -692,10 +638,14 @@ export class WalletIntelService {
             for (const tx of transfers) {
               const toAddress = compactAddress(tx.to);
               const timeSec = parseInt(tx.timeStamp, 10);
-              if (toAddress && Number.isFinite(timeSec)) {
+              const from = compactAddress(tx.from).toLowerCase();
+              const txId = compactAddress(tx.hash);
+              if (toAddress && from && txId && timeSec > 0 && tx.isError !== '1') {
                 const walletLower = toAddress.toLowerCase();
-                if (!earliestBuyTimeByWallet.has(walletLower)) {
-                  earliestBuyTimeByWallet.set(walletLower, timeSec);
+                const prior = observedActivityByWallet.get(walletLower);
+                if (!prior || timeSec < prior.atSec) {
+                  observedActivityByWallet.set(walletLower, { kind: 'token_transfer', provider: 'blockscout',
+                    from, to: walletLower, txId, atSec: timeSec });
                 }
               }
             }
@@ -703,7 +653,7 @@ export class WalletIntelService {
         } catch (err) {
           console.warn(`⚠️ Robinhood Block 2 Error: ${err.message}`);
         }
-        return { earliestBuyTimeByWallet };
+        return { observedActivityByWallet };
       })(),
 
       // Блок 3: Холдеры и графы связей (Moralis API / Explorer API)
@@ -748,11 +698,11 @@ export class WalletIntelService {
       })()
     ]).catch(err => {
       console.error(`⛔ Robinhood parallel analysis failed:`, err.message);
-      return [null, { earliestBuyTimeByWallet: new Map() }, { owners: [] }];
+      return [null, { observedActivityByWallet: new Map() }, { owners: [] }];
     });
 
     const poolRes = block1Res;
-    const earliestBuyTimeByWallet = block2Res?.earliestBuyTimeByWallet || new Map();
+    const observedActivityByWallet = block2Res?.observedActivityByWallet || new Map();
     const rawOwners = block3Res?.owners || [];
 
     if (!poolRes) {
@@ -766,7 +716,7 @@ export class WalletIntelService {
       const amount = decimalToNumber(owner.balance, decimals);
       const pct = totalSupply > 0 ? (amount / totalSupply) * 100 : 0;
       return {
-        wallet: compactAddress(owner.owner_address),
+        wallet: compactAddress(owner.owner_address).toLowerCase(),
         amount,
         pct
       };
@@ -791,7 +741,8 @@ export class WalletIntelService {
         pct: 0,
         fundingSource: devFunding.fundingSource,
         fundedAtSec: devFunding.fundedAtSec,
-        walletAgeDays: devFunding.walletAgeDays
+        walletAgeDays: devFunding.walletAgeDays,
+        fundingEvidence: devFunding.fundingEvidence
       };
     }
 
@@ -803,11 +754,10 @@ export class WalletIntelService {
     const holderWalletsData = await Promise.all(
       parsedOwners.slice(0, this.maxHolderWallets).map(async (owner) => {
         const funding = await getFundingSource(owner.wallet, explorerApiUrl, explorerApiKey);
-        const enteredTokenAtSec = earliestBuyTimeByWallet.get(owner.wallet.toLowerCase()) || null;
-        return {
-          ...owner,
-          ...funding,
-          enteredTokenAtSec
+        const event = observedActivityByWallet.get(owner.wallet) ?? null;
+        return { ...owner, ...funding,
+          earlySwap: event?.kind === 'indexed_swap' ? event : null,
+          entryEvidence: event?.kind === 'token_transfer' ? event : null,
         };
       })
     );
@@ -816,9 +766,9 @@ export class WalletIntelService {
     // Классификация и аналитика
     const behavior = classifyTokenBehavior({ buys24h: poolRes.buys24h, sells24h: poolRes.sells24h });
     const highSupplyWallets = holderWallets.filter(w => w.pct >= HIGH_SUPPLY_SHARE);
-    const fundingCluster = detectFundingCluster({ highSupplyWallets, behavior, token: { buys24h: poolRes.buys24h, sells24h: poolRes.sells24h } });
-    const transferPattern = classifyTransferPattern({ highSupplyWallets, holderDistribution, behavior });
-    const finalCreatedAtSec = poolCreatedAtSec || (Date.now() / 1000 - toNumber(token.ageMinutes, 0) * 60);
+    const fundingCluster = detectFundingCluster({ highSupplyWallets });
+    const transferPattern = classifyTransferPattern({ holderDistribution, behavior });
+    const finalCreatedAtSec = poolCreatedAtSec ?? null;
     const sniperBehavior = detectSniperBehavior({ token: { buys24h: poolRes.buys24h, ageMinutes: token.ageMinutes }, holderWallets, tokenCreatedAtSec: finalCreatedAtSec });
 
     const walletAgeDays = median([
@@ -826,7 +776,7 @@ export class WalletIntelService {
       ...highSupplyWallets.map(w => w.walletAgeDays)
     ]);
     const firstFundingSource = firstString(devWalletIntel?.fundingSource, highSupplyWallets[0]?.fundingSource, 'unknown');
-    const connectedWallets = this.countConnectedWallets(highSupplyWallets);
+    const connectedWallets = fundingCluster.isClustered ? fundingCluster.wallets.length : null;
 
     const riskLevel = this.classifyRisk({
       fundingCluster,
@@ -975,15 +925,14 @@ export class WalletIntelService {
     // or attribute current holders' historical tokens to an unverified creator.
     const behavior = classifyTokenBehavior(token);
     const highSupplyWallets = holderWallets.filter(wallet => wallet.pct >= HIGH_SUPPLY_SHARE);
-    const fundingCluster = detectFundingCluster({ highSupplyWallets, behavior, token });
-    const transferPattern = classifyTransferPattern({ highSupplyWallets, holderDistribution, behavior });
-    const tokenCreatedAtSec = Date.now() / 1000 - toNumber(token.ageMinutes, 0) * 60;
+    const fundingCluster = detectFundingCluster({ highSupplyWallets });
+    const transferPattern = classifyTransferPattern({ holderDistribution, behavior });
+    const tokenCreatedAtSec = null; // no independently verified launch time in the Solana path
     const sniperBehavior = detectSniperBehavior({ token, holderWallets, tokenCreatedAtSec });
     const walletAgeDays = median(highSupplyWallets.map(wallet => wallet.walletAgeDays));
     const firstFundingSource = firstString(highSupplyWallets[0]?.fundingSource, 'unknown');
-    const connectedWallets = holderCoverage.status === 'SAMPLED'
-      ? this.countConnectedWallets(highSupplyWallets)
-      : null;
+    const connectedWallets = holderCoverage.status === 'SAMPLED' && fundingCluster.isClustered
+      ? fundingCluster.wallets.length : null;
     const previousTokens = null;
     const previousRugpulls = null;
     const riskLevel = holderCoverage.status === 'SAMPLED'
@@ -1147,26 +1096,27 @@ export class WalletIntelService {
     const signatures = await this.getSignatures(wallet, 1000);
     const oldest = signatures.at(-1);
     const walletAgeDays = daysSince(oldest?.blockTime);
-    let fundingSource = '';
-    let fundedAtSec = oldest?.blockTime || null;
-
+    let fundingEvidence = null;
     if (oldest?.signature) {
-      const tx = await this.getParsedTransaction(oldest.signature);
-      fundingSource = parseSystemFunding(tx, wallet);
-      fundedAtSec = tx?.blockTime || fundedAtSec;
+      fundingEvidence = parseSystemFunding(await this.getParsedTransaction(oldest.signature), wallet);
     }
 
-    let enteredTokenAtSec = null;
+    let entryEvidence = null;
     if (tokenAccount) {
-      const tokenAccountSignatures = await this.getSignatures(tokenAccount, 1000);
-      enteredTokenAtSec = tokenAccountSignatures.at(-1)?.blockTime || null;
+      const tokenSignatures = await this.getSignatures(tokenAccount, 1000);
+      const seen = tokenSignatures.at(-1);
+      if (seen?.signature && seen.err === null && Number.isFinite(seen.blockTime) && seen.blockTime > 0) {
+        entryEvidence = { kind: 'account_activity', provider: 'solana_rpc',
+          txId: seen.signature, atSec: seen.blockTime, tokenAccount };
+      }
     }
 
     return {
-      walletAgeDays,
-      fundingSource,
-      fundedAtSec,
-      enteredTokenAtSec,
+      walletAgeDays: signatures.length < 1000 ? walletAgeDays : null,
+      fundingEvidence,
+      fundingSource: fundingEvidence?.from ?? '',
+      fundedAtSec: fundingEvidence?.atSec ?? null,
+      entryEvidence,
       txCountSample: signatures.length,
     };
   }
@@ -1221,17 +1171,14 @@ export class WalletIntelService {
 
   classifyRisk({ fundingCluster, previousRugpulls, holderDistribution, sniperBehavior, behavior, walletAgeDays, connectedWallets, transferPattern }) {
     let score = 0;
-    if (fundingCluster.value === 'DETECTED') score += 3;
+    if (fundingCluster.value === 'SHARED_SOURCE') score += 1;
     if (previousRugpulls > 0) score += Math.min(previousRugpulls, 3);
     if (holderDistribution.topHolderPct >= 20) score += 2;
     if (holderDistribution.top5Pct >= 45) score += 2;
-    if (sniperBehavior.value === 'STRONG') score += 2;
     if (behavior === 'sell_pressure') score += 1;
     
     if (walletAgeDays !== null && walletAgeDays <= 7) score += 1;
-    if (connectedWallets >= 3) score += 1;
     if (transferPattern.value === 'whale_concentrated') score += 1;
-    if (transferPattern.value === 'clustered_sells') score += 2;
 
     if (score >= 5) return 'HIGH';
     if (score >= 2) return 'MEDIUM';
@@ -1240,10 +1187,10 @@ export class WalletIntelService {
 
   buildSummary({ fundingCluster, previousRugpulls, holderDistribution, sniperBehavior, transferPattern }) {
     const parts = [];
-    if (fundingCluster.value === 'DETECTED') parts.push('обнаружен funding cluster');
+    if (fundingCluster.value === 'SHARED_SOURCE') parts.push('наблюдается общий источник; контроль не доказан');
     if (previousRugpulls > 0) parts.push(`rugpull-history: ${previousRugpulls}`);
     if (holderDistribution.top5Pct >= 45) parts.push(`top-5 держат ${holderDistribution.top5Pct.toFixed(1)}%`);
-    if (sniperBehavior.value !== 'NONE') parts.push(`sniper ${sniperBehavior.value.toLowerCase()}`);
+    if (sniperBehavior.value === 'EARLY_SWAPS_OBSERVED') parts.push('наблюдаются ранние swaps');
     if (!parts.length) parts.push(`pattern: ${transferPattern.value}`);
     return parts.join('; ');
   }

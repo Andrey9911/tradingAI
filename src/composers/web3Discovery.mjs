@@ -94,7 +94,7 @@ function formatWalletIntel(walletIntel) {
   const distribution = walletIntel.holderDistribution || {};
   const cluster = walletIntel.fundingCluster || {};
   const clusterText = cluster.isClustered
-    ? `cluster YES (${escapeHtml(cluster.source || 'same funding')})`
+    ? `общий источник (${escapeHtml(cluster.source || 'подтверждён перевод')})`
     : (cluster.isClustered === false && (!walletIntel.holderCoverage
       || walletIntel.holderCoverage.status === 'SAMPLED') ? 'cluster no' : 'cluster unknown');
 
