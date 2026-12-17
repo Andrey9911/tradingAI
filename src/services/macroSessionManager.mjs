@@ -5,6 +5,8 @@ const MINUTE_MS = 60 * 1000;
 export const NORMAL_TTL_MS = 15 * MINUTE_MS;
 export const ACTIVE_TTL_MS = 5 * MINUTE_MS;
 const FRED_TTL_MS = 6 * 60 * MINUTE_MS;
+const CALENDAR_TTL_MS = 30 * MINUTE_MS;
+const ERROR_COOLDOWN_MS = 2 * MINUTE_MS;
 const MAX_LOG_ENTRIES = 30;
 const HISTORICAL_RELEASES_LIMIT = 3;
 
@@ -117,6 +119,7 @@ export class MacroSessionManager {
     this.now = now;
     this.calendar = [];
     this.calendarFetchedAt = null;
+    this.calendarSource = null;
     this.marketSnapshot = null;
     this.marketUpdatedAt = null;
     this.fredSnapshot = null;
@@ -126,6 +129,10 @@ export class MacroSessionManager {
     this.sourceStatus = {};
     this.logs = [];
     this.initializationPromise = null;
+    this.calendarAttemptAt = null;
+    this.fredAttemptAt = null;
+    this.fredRefreshPromise = null;
+    this.fredSeriesUpdatedAt = {};
   }
 
   /** Creates external provider clients only when a session refresh actually needs them. */
@@ -163,20 +170,27 @@ export class MacroSessionManager {
     }
   }
 
-  /** Lazily fetches the event calendar once for the in-memory session. */
-  async initialize() {
-    if (this.calendarFetchedAt) return this.calendar;
-    if (!this.initializationPromise) {
-      this.initializationPromise = this.track('Finnhub', () => this.getMacroService().getUpcomingCryptoMacroCalendar(), {
-        count: calendar => calendar.length,
-      }).then(calendar => {
-        this.calendar = calendar;
-        this.calendarFetchedAt = this.now();
-        return calendar;
-      }).finally(() => {
-        this.initializationPromise = null;
-      });
-    }
+  /** Refreshes the calendar on demand and retains the last good response on failures. */
+  async initialize({ force = false } = {}) {
+    if (this.initializationPromise) return this.initializationPromise;
+    const now = this.now();
+    if (!force && ((this.calendarAttemptAt != null && now - this.calendarAttemptAt < ERROR_COOLDOWN_MS)
+        || (this.calendarFetchedAt != null && now - this.calendarFetchedAt < CALENDAR_TTL_MS))) return this.calendar;
+    this.calendarAttemptAt = now;
+    this.initializationPromise = this.track('Finnhub', async () => {
+      const provider = this.getMacroService();
+      if (typeof provider.getCalendarResult === 'function') return provider.getCalendarResult();
+      return { events: await provider.getUpcomingCryptoMacroCalendar(), source: null };
+    }, { count: result => result.events.length, ttlMs: CALENDAR_TTL_MS }).then(result => {
+      this.calendar = result.events;
+      this.calendarSource = result.source;
+      this.calendarFetchedAt = this.now();
+      if (result.source === 'Forex Factory') {
+        this.sourceStatus.Finnhub = { status: 'fallback', message: result.fallbackReason || 'Finnhub key not configured',
+          updatedAt: new Date(this.now()).toISOString() };
+      }
+      return this.calendar;
+    }).finally(() => { this.initializationPromise = null; });
     return this.initializationPromise;
   }
 
@@ -216,15 +230,51 @@ export class MacroSessionManager {
     return this.marketSnapshot;
   }
 
-  /** Refreshes the current FRED slice less frequently than intraday market quotes. */
-  async refreshFredSnapshot() {
-    const values = await this.track('FRED', () => this.getMacroService().getKeyMacroIndicators({ daysBack: 730, limit: 1000 }), {
-      ttlMs: FRED_TTL_MS,
-      count: result => Object.values(result).reduce((total, rows) => total + rows.length, 0),
-    });
-    this.fredSnapshot = Object.fromEntries(Object.entries(values).map(([key, rows]) => [key, rows.at(-1) ?? null]));
-    this.fredUpdatedAt = this.now();
-    return this.fredSnapshot;
+  /** Refreshes FRED without replacing good cached series with partial or empty results. */
+  async refreshFredSnapshot({ force = false } = {}) {
+    if (this.fredRefreshPromise) return this.fredRefreshPromise;
+    const now = this.now();
+    const fresh = Object.keys(FRED_SERIES).every(key =>
+      this.fredSeriesUpdatedAt[key] != null && now - this.fredSeriesUpdatedAt[key] < FRED_TTL_MS);
+    if (!force && (fresh || (this.fredAttemptAt != null && now - this.fredAttemptAt < ERROR_COOLDOWN_MS))) {
+      return this.fredSnapshot;
+    }
+    this.fredAttemptAt = now;
+    this.fredRefreshPromise = this.track('FRED', async () => {
+      const values = await this.getMacroService().getKeyMacroIndicators({ daysBack: 730, limit: 1000 });
+      const latest = Object.fromEntries(Object.keys(FRED_SERIES).flatMap(key => {
+        const row = values?.[key]?.at(-1);
+        return row?.date && Number.isFinite(row.value) ? [[key, row]] : [];
+      }));
+      if (!Object.keys(latest).length) throw new Error('FRED: NO_OBSERVATIONS');
+      return latest;
+    }, { ttlMs: FRED_TTL_MS, count: result => Object.keys(result).length }).then(latest => {
+      const updatedAt = this.now();
+      this.fredSnapshot = { ...this.fredSnapshot, ...latest };
+      for (const key of Object.keys(latest)) this.fredSeriesUpdatedAt[key] = updatedAt;
+      this.fredUpdatedAt = updatedAt;
+      if (Object.keys(latest).length < Object.keys(FRED_SERIES).length) {
+        this.sourceStatus.FRED.status = 'partial';
+        this.sourceStatus.FRED.message = 'Some FRED series are missing; retained cached series';
+        this.log('FRED', 'partial', { records: Object.keys(latest).length });
+      }
+      return this.fredSnapshot;
+    }).finally(() => { this.fredRefreshPromise = null; });
+    return this.fredRefreshPromise;
+  }
+
+  /** Lightweight input for signals: no historical research, Yahoo, or CCXT calls. */
+  async getSignalMacroSnapshot() {
+    await Promise.allSettled([this.initialize(), this.refreshFredSnapshot()]);
+    return {
+      generatedAt: new Date(this.now()).toISOString(),
+      calendar: this.calendar, calendarFetchedAt: this.calendarFetchedAt,
+      fred: this.fredSnapshot, fredSeriesUpdatedAt: { ...this.fredSeriesUpdatedAt },
+      calendarHealth: this.sourceStatus.Finnhub?.status ?? 'unknown',
+      fredHealth: this.sourceStatus.FRED?.status ?? 'unknown',
+      calendarTtlMs: CALENDAR_TTL_MS,
+      fredTtlMs: FRED_TTL_MS,
+    };
   }
 
   /** Retrieves three recent comparable FRED observation dates and surrounding market windows. */
@@ -281,7 +331,7 @@ export class MacroSessionManager {
   /** Returns a self-contained session snapshot for observability UI consumers. */
   async getSnapshot({ force = false, forceHistorical = false } = {}) {
     try {
-      await this.initialize();
+      await this.initialize({ force });
     } catch {
       // Calendar failures are surfaced in sourceStatus and logs; quote cache can still refresh.
     }
@@ -289,14 +339,13 @@ export class MacroSessionManager {
     if (force || !this.marketSnapshot || this.now() - this.marketUpdatedAt >= ttlMs) {
       try { await this.refreshMarketSnapshot(); } catch { /* status is recorded by track */ }
     }
-    if (force || !this.fredSnapshot || this.now() - this.fredUpdatedAt >= FRED_TTL_MS) {
-      try { await this.refreshFredSnapshot(); } catch { /* status is recorded by track */ }
-    }
+    try { await this.refreshFredSnapshot({ force }); } catch { /* status is recorded by track */ }
     const upcoming = getNearestUpcomingEvent(this.calendar, this.now());
-    if (upcoming && (forceHistorical || !this.historical)) {
+    if (upcoming && (forceHistorical || this.historicalEventKey !== `${upcoming.event}|${upcoming.date}`)) {
       try { await this.refreshHistoricalComparison(upcoming, { force: forceHistorical }); } catch { /* status is recorded by track */ }
     }
-    const comparison = compareCurrentToHistory(this.marketSnapshot?.markets, this.historical);
+    const currentHistory = upcoming && this.historicalEventKey === `${upcoming.event}|${upcoming.date}` ? this.historical : null;
+    const comparison = compareCurrentToHistory(this.marketSnapshot?.markets, currentHistory);
     return {
       generatedAt: new Date(this.now()).toISOString(),
       calendar: this.calendar,
@@ -305,7 +354,8 @@ export class MacroSessionManager {
       marketUpdatedAt: this.marketUpdatedAt ? new Date(this.marketUpdatedAt).toISOString() : null,
       fred: this.fredSnapshot,
       fredUpdatedAt: this.fredUpdatedAt ? new Date(this.fredUpdatedAt).toISOString() : null,
-      historical: this.historical,
+      historical: currentHistory,
+      calendarSource: this.calendarSource,
       comparison,
       sourceStatus: this.sourceStatus,
       logs: this.logs.slice(-7),

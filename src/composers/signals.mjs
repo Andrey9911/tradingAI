@@ -11,6 +11,7 @@ import { getTopTrades } from '../services/topTradesService.mjs';
 import ccxt from 'ccxt';
 import { RSI, EMA } from 'technicalindicators';
 import { createSignal, getWaitingSignals, updateSignalStatus, ensureSignalDatabaseConnection } from '../db/supabaseClient.mjs';
+import { getSignalMacroContext, renderMacroQuote } from '../services/macroSignalContext.mjs';
 import { runTelegramSignalIngestion } from '../services/telegramSignalIngestionService.mjs';
 
 const DEFAULT_SIGNAL_SETTINGS = {
@@ -68,6 +69,7 @@ export async function checkWaitingSignals({
   confirmationMovePct = Number(process.env.SIGNAL_CONFIRMATION_MOVE_PCT || 5),
   recheckMinutes = Number(process.env.SIGNAL_RECHECK_MINUTES || 15),
   onStatusUpdate = null,
+  macroContext = null,
 } = {}) {
   const waitingSignals = await repository.getWaitingSignals();
   const results = [];
@@ -133,6 +135,7 @@ export async function checkWaitingSignals({
 
       const analysis = await ai.evaluateDiscoveredToken({
         ticker: symbol,
+        macroContext,
         direction: signal.direction.toUpperCase(),
         description: `Повторная проверка WAITING-сигнала. Entry: ${signal.entry_price}; POI: ${signal.poi_low ?? '—'}–${signal.poi_high ?? '—'}.`,
         market: { ...ticker, currentPrice },
@@ -439,13 +442,15 @@ export async function runSignalSearch(ctx) {
 
  
   try {
+    const macroContextPromise = getSignalMacroContext();
     // Запускаем фоновый процесс сканирования сигналов в Telegram
     void runTelegramSignalIngestion()
       .then(results => console.log('Telegram signal ingestion completed:', results))
       .catch(error => console.error('Telegram signal ingestion failed:', error));
 
        //Анализируем сигналы WAITING, которые уже есть в базе
-    const waitingResults = await checkWaitingSignals({ bybit, ai, onStatusUpdate: updateStatus });
+    const macroContext = await macroContextPromise;
+    const waitingResults = await checkWaitingSignals({ bybit, ai, onStatusUpdate: updateStatus, macroContext });
     const confirmed = waitingResults.filter(result => result.status === 'CONFIRMED');
     await updateStatus(`🗂 WAITING-сигналы: проверено ${waitingResults.length}, подтверждено ${confirmed.length}`);
     for (const result of confirmed) {
@@ -562,6 +567,7 @@ export async function runSignalSearch(ctx) {
 
       const verdict = await ai.evaluateEntrySignal({
         symbol: sym,
+        macroContext,
         lastPrice,
         change24h: chg,
         volume24h: t.volume24h,
@@ -598,6 +604,7 @@ export async function runSignalSearch(ctx) {
     let text = `<b>🔍 Поиск сигналов</b>\n`;
     text += `<i>Продажа: спред ≥ ${settings.sellSpreadPct}% к цене покупки (последняя или средняя 3 сделок). Вход: топ по объёму, 24ч ≤ +${settings.maxEntryChg24Pct}%, без крупной позиции (&gt; ${settings.holdSkipUsd} USDT).</i>\n\n`;
 
+    text += `${renderMacroQuote(macroContext)}\n\n`;
     text += `<b>📈 Сигналы на продажу</b>\n`;
     if (!sellSignals.length) {
       text += 'Нет активов с ростом от базы покупки выше порога.\n\n';
@@ -665,9 +672,6 @@ export async function runSignalSearch(ctx) {
       }
 
       // Отправляем чанк
-      await ctx.reply(chunks[i], options).catch(err => {
-        console.error(`Ошибка при отправке чанка ${i}:`, err);
-      });
       await ctx.reply(chunks[i], options);
 
     }
@@ -691,6 +695,12 @@ function chunkHtmlMessage(html, maxLen) {
   while (rest.length > maxLen) {
     let cut = rest.lastIndexOf('\n', maxLen);
     if (cut < maxLen / 2) cut = maxLen;
+    const blockStart = rest.lastIndexOf('<blockquote>', cut);
+    if (blockStart > rest.lastIndexOf('</blockquote>', cut)) {
+      // Keep the short macro/market quote intact when a Telegram chunk boundary cuts it.
+      const blockEnd = rest.indexOf('</blockquote>', cut);
+      if (blockStart > 0 && blockEnd >= 0 && blockEnd + '</blockquote>'.length - blockStart <= maxLen) cut = blockStart;
+    }
     parts.push(rest.slice(0, cut));
     rest = rest.slice(cut).trimStart();
   }
@@ -751,6 +761,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     const telegramScraper = new TelegramScraperService();
     
     // Smart Input Resolver: detect if ticker is a contract address
+    const macroContextPromise = getSignalMacroContext();
     const isAddress = /^0x[a-fA-F0-9]{40}$/.test(ticker.trim()) || /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(ticker.trim());
     const analysisRoute = resolveAnalysisRoute(ticker, isAddress);
     let resolvedTicker = ticker.trim();
@@ -858,6 +869,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     
     const aggregatedData = {
       ticker: resolvedTicker,
+      macroContext: await macroContextPromise,
       direction,
       description,
       market: {
@@ -1017,6 +1029,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
 
     let report = `📌 <b>Анализ актива: ${assetName} (${exchangeName})</b>\n<b>Вердикт:</b> ${verdictEmoji} ${verdictLabel}\n\n`;
     if (aiResponse.reason) report += `• ${escapeHtml(aiResponse.reason)}\n\n`;
+    report += `${renderMacroQuote(aggregatedData.macroContext)}\n\n`;
     report += `&gt; <b>Рынок:</b> ${marketPrice} (${inlineCode(marketChange)})\n`;
     report += `&gt; <b>RSI(14):</b> ${inlineCode(marketRsi)} | <b>Vol Spike:</b> ${inlineCode(marketVolume)}\n`;
     report += `&gt; <b>OI Изм.:</b> ${inlineCode(marketOi)} | <b>Фандинг:</b> ${inlineCode(marketFunding)}\n\n`;
@@ -1058,7 +1071,9 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     }
 
     await ctx.api.deleteMessage(loading.chat.id, loading.message_id).catch(() => {});
-    await ctx.reply(report, { parse_mode: 'HTML' });
+    for (const part of chunkHtmlMessage(report, 4000)) {
+      await ctx.reply(part, { parse_mode: 'HTML' });
+    }
 
   } catch (err) {
     console.error('runUserSignalAnalysis', err);

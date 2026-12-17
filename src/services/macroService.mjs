@@ -19,6 +19,7 @@ export const MARKET_SYMBOLS = Object.freeze({
 const ALLOWED_INTERVALS = new Set(['5m', '15m', '1h']);
 const CRYPTO_MACRO_KEYWORDS = /CPI|FOMC|FED INTEREST RATE|INTEREST RATE|NON[- ]FARM PAYROLLS|PPI|GDP|UNEMPLOYMENT/i;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const PROVIDER_TIMEOUT_MS = 4000;
 
 /** Removes FRED missing observations and returns numeric chronological values. */
 export function normalizeFredObservations(observations = []) {
@@ -31,9 +32,11 @@ export function normalizeFredObservations(observations = []) {
 /** Normalizes Yahoo chart records into a stable candle DTO. */
 export function normalizeYahooCandles(candles = []) {
   return candles
-    .map(row => {
-      const timestamp = row.date instanceof Date ? row.date.getTime() : Number(row.timestamp ?? row.date);
-      return {
+    .flatMap(row => {
+      const timestamp = row?.date instanceof Date ? row.date.getTime() : Number(row?.timestamp ?? row?.date);
+      if (!Number.isFinite(timestamp) || Math.abs(timestamp) > 8.64e15
+          || [row.open, row.high, row.low, row.close].some(value => value == null || value === '')) return [];
+      return [{
         timestamp,
         isoDate: new Date(timestamp).toISOString(),
         open: Number(row.open),
@@ -41,7 +44,7 @@ export function normalizeYahooCandles(candles = []) {
         low: Number(row.low),
         close: Number(row.close),
         volume: Number(row.volume ?? 0),
-      };
+      }];
     })
     .filter(candle => Number.isFinite(candle.timestamp)
       && Number.isFinite(candle.open)
@@ -105,6 +108,18 @@ export class MacroService {
     this.finnhubApiKey = finnhubApiKey ?? process.env.FINNHUB_API_KEY; // [SECURE_VARIABLE]
   }
 
+  /** Bounded request with safe diagnostics: do not expose URLs carrying API keys. */
+  async fetchProvider(url, source) {
+    const signal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
+    try {
+      return await this.fetch(url, { signal });
+    } catch (error) {
+      const code = signal.aborted ? 'TIMEOUT' : error?.cause?.code || error?.code || 'NETWORK';
+      const safeCode = /^[A-Z_0-9-]{1,50}$/.test(String(code)) ? code : 'NETWORK';
+      throw new Error(`${source}: ${safeCode}`);
+    }
+  }
+
   /** Fetches one FRED series for an explicit date period and removes missing dots. */
   async getFredSeries(seriesId, period = {}) {
     if (!seriesId) throw new TypeError('seriesId is required');
@@ -118,7 +133,7 @@ export class MacroService {
       observation_end: endDate,
       ...(limit ? { limit: String(limit) } : {}),
     });
-    const response = await this.fetch(`https://api.stlouisfed.org/fred/series/observations?${params}`);
+    const response = await this.fetchProvider(`https://api.stlouisfed.org/fred/series/observations?${params}`, 'FRED');
     if (!response.ok) throw new Error(`FRED request failed: ${response.status}`);
     const payload = await response.json();
     return normalizeFredObservations(payload.observations);
@@ -130,7 +145,7 @@ export class MacroService {
     if (!this.fredApiKey) throw new Error('FRED_API_KEY is required');
     const { startDate, endDate, limit } = resolveFredPeriod(period);
     const seriesParams = new URLSearchParams({ series_id: seriesId, api_key: this.fredApiKey, file_type: 'json' });
-    const seriesResponse = await this.fetch(`https://api.stlouisfed.org/fred/series/release?${seriesParams}`);
+    const seriesResponse = await this.fetchProvider(`https://api.stlouisfed.org/fred/series/release?${seriesParams}`, 'FRED');
     if (!seriesResponse.ok) throw new Error(`FRED series metadata request failed: ${seriesResponse.status}`);
     const seriesPayload = await seriesResponse.json();
     const releaseId = seriesPayload.releases?.[0]?.id;
@@ -143,7 +158,7 @@ export class MacroService {
       sort_order: 'desc',
       limit: String(limit || 1000),
     });
-    const releaseResponse = await this.fetch(`https://api.stlouisfed.org/fred/releases/dates?${releaseParams}`);
+    const releaseResponse = await this.fetchProvider(`https://api.stlouisfed.org/fred/releases/dates?${releaseParams}`, 'FRED');
     if (!releaseResponse.ok) throw new Error(`FRED release dates request failed: ${releaseResponse.status}`);
     const releasePayload = await releaseResponse.json();
     return (releasePayload.release_dates || [])
@@ -158,7 +173,12 @@ export class MacroService {
       key,
       await this.getFredSeries(seriesId, period),
     ]));
-    return Object.fromEntries(settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : []));
+    const values = Object.fromEntries(settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : []));
+    if (!Object.values(values).some(rows => rows.length)) {
+      const reason = settled.find(result => result.status === 'rejected')?.reason?.message;
+      throw new Error(reason || 'FRED: NO_OBSERVATIONS');
+    }
+    return values;
   }
 
   /** Fetches short-interval commodity or index candles from Yahoo Finance. */
@@ -191,31 +211,50 @@ export class MacroService {
 
   /** Retrieves and filters the upcoming US high-impact events relevant to crypto. */
   async getUpcomingCryptoMacroCalendar(daysAhead = 7) {
+    return (await this.getCalendarResult(daysAhead)).events;
+  }
+
+  async getCalendarResult(daysAhead = 7) {
     const days = Math.max(1, Math.floor(Number(daysAhead) || 7));
     const from = new Date();
     const to = new Date(from.getTime() + days * DAY_MS);
     let events;
+    let source = 'Finnhub';
+    let primaryFailure = null;
     if (this.finnhubApiKey) {
       const params = new URLSearchParams({
         from: from.toISOString().slice(0, 10),
         to: to.toISOString().slice(0, 10),
         token: this.finnhubApiKey,
       });
-      const response = await this.fetch(`https://finnhub.io/api/v1/calendar/economic?${params}`);
-      if (response.ok) {
-        const payload = await response.json();
-        events = payload.economicCalendar || payload.data || [];
+      try {
+        const response = await this.fetchProvider(`https://finnhub.io/api/v1/calendar/economic?${params}`, source);
+        if (!response.ok) throw new Error(`Finnhub: HTTP ${response.status}`);
+        const payload = await response.json().catch(() => null);
+        const rows = payload?.economicCalendar ?? payload?.data;
+        if (!Array.isArray(rows)) throw new Error('Finnhub: INVALID_PAYLOAD');
+        events = rows; // A valid empty calendar is not a network failure.
+      } catch (err) {
+        primaryFailure = err.message;
       }
     }
     if (!events) {
-      const response = await this.fetch('https://nfs.faireconomy.media/ff_calendar_thisweek.json');
-      if (!response.ok) throw new Error(`Macro calendar request failed: ${response.status}`);
-      events = await response.json();
+      source = 'Forex Factory';
+      try {
+        const response = await this.fetchProvider('https://nfs.faireconomy.media/ff_calendar_thisweek.json', source);
+        if (!response.ok) throw new Error(`Forex Factory: HTTP ${response.status}`);
+        events = await response.json().catch(() => null);
+        if (!Array.isArray(events)) throw new Error('Forex Factory: INVALID_PAYLOAD');
+      } catch (err) {
+        throw new Error([primaryFailure, err.message].filter(Boolean).join('; '));
+      }
     }
-    return events
+    const normalized = events
       .filter(isCryptoRelevantMacroEvent)
       .map(event => ({
         date: event.date || event.time || null,
+        source,
+        ...(primaryFailure ? { fallbackReason: primaryFailure } : {}),
         event: event.event || event.title || event.name,
         country: event.country || event.currency,
         impact: event.impact,
@@ -224,6 +263,7 @@ export class MacroService {
         previous: event.previous ?? null,
       }))
       .sort((left, right) => String(left.date).localeCompare(String(right.date)));
+    return { events: normalized, source, fallbackReason: primaryFailure };
   }
 }
 
