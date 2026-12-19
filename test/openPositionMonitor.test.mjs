@@ -200,3 +200,78 @@ test('existing server client writes snapshots and opens without a second key',as
     ['open_positions','owner','account','BTCUSDT','owner_id,account_ref,symbol,position_idx,side'],
   ]);
 });
+
+test('ENTRY_WARNING publishes immediately, even if alert-state storage or market reads fail',async()=>{
+  const steps=[];
+  const worker=makePositionAlertWorker({
+    list:async()=>[position],sync:async()=>{},quote:async()=>({mark:106,at:stamp}),
+    context:async()=>{steps.push('market');throw new Error('Bybit timeout');},
+    loadBehavior:async()=>{throw new Error('DB timeout');},
+    pause:async()=>{},now:()=>stamp,notify:async text=>{steps.push('alert');assert.match(text,/больше 5%/);},
+    setAlert:async()=>{throw new Error('DB write');},onError:()=>steps.push('write failed'),
+    reportVerdict:async ({run})=>{steps.push('progress');assert.equal(await run(),'Недостаточно данных');},
+    explain:async (payload)=>{
+      assert.equal(payload.kind,'ENTRY_WARNING');
+      assert.equal(payload.market.mark,106);
+      assert.equal(payload.market.oi1h,undefined);
+      assert.equal(payload.behaviorPatterns,null);
+      assert.equal(payload.position.takeProfit,92);
+      steps.push('model');
+      return 'Недостаточно данных';
+    },
+  });
+  await worker.run();await worker.drainVerdicts();
+  assert.equal(steps[0],'alert');
+  assert.ok(steps.indexOf('progress')<steps.indexOf('market'));
+  assert.ok(steps.includes('model'));
+  assert.ok(steps.includes('write failed'));
+});
+
+test('one hanging verdict times out without blocking the next alert or verdict',async()=>{
+  const first={...position,symbol:'BTCUSDT'};
+  const second={...position,symbol:'ETHUSDT',id:'q'};
+  const alerts=[],reports=[];
+  const worker=makePositionAlertWorker({
+    list:async()=>[first,second],sync:async()=>{},quote:async()=>({mark:106,at:stamp}),context:async()=>null,
+    pause:async()=>{},now:()=>stamp,notify:async text=>{alerts.push(text);},
+    verdictTimeoutMs:25,reportVerdict:async ({symbol,run})=>{reports.push([symbol,await run()]);},
+    explain:async (payload)=>payload.symbol==='BTCUSDT'?new Promise(()=>{}):'Вердикт готов',
+  });
+  await worker.run();
+  assert.equal(alerts.length,2);
+  await worker.drainVerdicts();
+  assert.match(reports[0][1],/вовремя/);
+  assert.deepEqual(reports[1],['ETHUSDT','Вердикт готов']);
+});
+
+test('stop cancels an active verdict and drops the queue',async()=>{
+  let started,release;
+  const beginning=new Promise(r=>{started=r;});
+  const reports=[];
+  const worker=makePositionAlertWorker({
+    list:async()=>[position,{...position,symbol:'ETHUSDT',id:'q'}],sync:async()=>{},
+    quote:async()=>({mark:106,at:stamp}),context:async()=>null,pause:async()=>{},now:()=>stamp,notify:async()=>{},
+    reportVerdict:async ({symbol,run})=>{reports.push([symbol,await run()]);},
+    explain:async ()=>new Promise(r=>{release=r;started();}),
+  });
+  await worker.run();await beginning;
+  worker.stop();
+  release('late verdict');
+  await worker.drainVerdicts();
+  assert.equal(reports.length,1);
+  assert.match(reports[0][1],/отменён/);
+});
+
+test('ENTRY_WARNING validates the distinct structured verdict, rejecting fabricated confidence or truncated JSON',async t=>{
+  const ai=new AIService();ai.apiKey='fake';ai.models=['demo:free'];
+  let choice={finish_reason:'stop',message:{content:JSON.stringify({
+    kind:'ENTRY_WARNING',assessment:'RISK_PERSISTS',note:'Давление подтверждено.'})}};
+  t.mock.method(globalThis,'fetch',async ()=>({ok:true,json:async()=>({choices:[choice]})}));
+  const market={oi1h:3,price1h:2,relativeVolume:2};
+  assert.match(await ai.reviewOpenPosition({kind:'ENTRY_WARNING',market}),/Давление сохраняется/);
+  assert.equal(await ai.reviewOpenPosition({kind:'ENTRY_WARNING',market:{...market,oi1h:null}}),null);
+  choice={...choice,finish_reason:'length'};
+  assert.equal(await ai.reviewOpenPosition({kind:'ENTRY_WARNING',market}),null);
+  choice={finish_reason:'stop',message:{content:'not json'}};
+  assert.equal(await ai.reviewOpenPosition({kind:'ENTRY_WARNING',market}),null);
+});
