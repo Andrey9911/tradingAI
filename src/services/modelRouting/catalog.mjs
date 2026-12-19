@@ -16,7 +16,6 @@ export function selectVisionModels(data, limit = 5) {
       zeroOrOmitted(price?.image) &&
       zeroOrOmitted(price?.internal_reasoning) &&
       model.architecture?.input_modalities?.includes('text') &&
-      model.architecture?.input_modalities?.includes('image') &&
       model.architecture?.output_modalities?.includes('text') &&
       (!Array.isArray(model.endpoints) || model.endpoints.includes('/api/v1/chat/completions')) &&
       (!Array.isArray(model.supported_parameters) || model.supported_parameters.includes('max_tokens')) &&
