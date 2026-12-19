@@ -26,11 +26,18 @@ Database: Supabase (PostgreSQL)
 AI Engine: OpenRouter API
 
 ⚙️ AI Configuration
-You can manage the AI models in your .env file. The bot will try them in the order they are listed:
+The bot and extension read active models from `data/extension-openrouter-models.json`.
+To change the minimum interval between OpenRouter chat requests, set this in `.env`:
 
-Bash
-# Example model priority list
-OPENROUTER_FREE_MODELS="google/gemma-2-9b-it:free,meta-llama/llama-3.2-3b-instruct:free,qwen/qwen3-next-80b-a3b-instruct:free"
+```dotenv
+OPENROUTER_REQUEST_INTERVAL_MS=3200
+```
+
+The default is 3200 ms (valid values: 1–60000). The interval is shared by all
+routes in the same Node.js process, including retries. After a provider 429,
+the affected route also waits for `Retry-After` if present. Waiting counts
+toward the route deadline; it does not extend it.
+
 🚀 Quick Start
 1. Clone the Repository
 Bash

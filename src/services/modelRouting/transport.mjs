@@ -1,7 +1,41 @@
+import { performance } from 'node:perf_hooks';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { logModelRouting, safeModelId } from './logger.mjs';
 
 export const OPENROUTER_CHAT_URL='https://openrouter.ai/api/v1/chat/completions';
 export const FREE_ROUTER='openrouter/free';
+
+const DEFAULT_REQUEST_INTERVAL_MS=3200;
+let lastRequestStarted=-Infinity;
+
+function requestIntervalMs() {
+  const value=process.env.OPENROUTER_REQUEST_INTERVAL_MS?.trim();
+  const ms=Number(value);
+  return value && Number.isSafeInteger(ms) && ms>0 && ms<=60_000
+    ? ms : DEFAULT_REQUEST_INTERVAL_MS;
+}
+
+function retryAfterMs(headers) {
+  const value=headers?.get?.('retry-after')?.trim();
+  if (!value) return 0;
+  if (/^\d+$/.test(value)) return Number(value)*1000;
+  const date=Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0,date-Date.now()) : 0;
+}
+
+async function waitForRequestSlot(interval, notBefore, signal) {
+  for (;;) {
+    signal.throwIfAborted();
+    const now=performance.now();
+    const remaining=Math.max(lastRequestStarted+interval,notBefore)-now;
+    if (remaining<=0) {
+      // No await between checking and reserving: concurrent routes share this start time.
+      lastRequestStarted=now;
+      return;
+    }
+    await sleep(Math.min(Math.ceil(remaining),2_147_483_647),undefined,{signal});
+  }
+}
 
 const reasons={
   KEY:'OpenRouter не принял ключ (401/403)', NO_KEY:'OPENROUTER_API_KEY не задан',
@@ -69,9 +103,16 @@ export async function routeOpenRouter({
   if (!candidates.length) throw new ModelRoutingError(['NO_MODEL']);
   const failed=[];
   const total=AbortSignal.timeout(deadlineMs);
+  const queueSignal=signal ? AbortSignal.any([total,signal]) : total;
+  const interval=requestIntervalMs();
+  let notBefore=-Infinity;
 
   for (const [index,model] of candidates.entries()) {
-    if (signal?.aborted || total.aborted) break;
+    try {
+      await waitForRequestSlot(interval,notBefore,queueSignal);
+    } catch {
+      break;
+    }
     const attempt=AbortSignal.timeout(attemptMs);
     const combined=AbortSignal.any([total,attempt,...(signal?[signal]:[])]);
     const started=Date.now();
@@ -90,6 +131,7 @@ export async function routeOpenRouter({
       } catch (error) { if (combined.aborted) throw error; }
       if (!response.ok || body?.error) {
         [code,again]=failure(!response.ok ? status : (Number(body.error.code)||502),body,response.headers);
+        if (code==='PROVIDER') notBefore=performance.now()+retryAfterMs(response.headers);
       } else {
         const checked=validate(body);
         if ('value' in checked) {
