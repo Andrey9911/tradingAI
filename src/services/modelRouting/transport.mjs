@@ -69,7 +69,7 @@ export function acceptText(body) {
 }
 
 export async function routeOpenRouter({
-  route, apiKey, apiUrl=OPENROUTER_CHAT_URL, models, request, validate=acceptText, signal, onStatusUpdate,
+  route, operation, apiKey, apiUrl=OPENROUTER_CHAT_URL, models, request, validate=acceptText, signal, onStatusUpdate,
   maxAttempts=5, onAttempt,
 }) {
   if (!apiKey?.trim()) throw new ModelRoutingError(['NO_KEY']);
@@ -84,7 +84,7 @@ export async function routeOpenRouter({
     const attempt=AbortSignal.timeout(timeouts.request);
     const combined=AbortSignal.any([total,attempt,...(signal?[signal]:[])]);
     const started=Date.now();
-    let code,again=true,status;
+    let code,again=true,status,truncation;
     try {
       const response=await withAbort(()=>fetch(apiUrl,{
         method:'POST',signal:combined,
@@ -106,6 +106,14 @@ export async function routeOpenRouter({
           return {body,value:checked.value,model};
         }
         code=checked.code??'FORMAT';
+        if (code==='TRUNCATED') {
+          truncation={
+            operation,
+            max_tokens:request?.max_completion_tokens??request?.max_tokens,
+            completion_tokens:body?.usage?.completion_tokens,
+            reasoning_tokens:body?.usage?.completion_tokens_details?.reasoning_tokens,
+          };
+        }
       }
     } catch {
       if (signal?.aborted) break;
@@ -113,7 +121,8 @@ export async function routeOpenRouter({
     }
     failed.push(code);
     const next=again && index+1<candidates.length && !total.aborted && !signal?.aborted;
-    logModelRouting({route,event:next?'retry':'failed',model,http:status,code,attempt:index+1,durationMs:Date.now()-started});
+    logModelRouting({route,event:next?'retry':'failed',model,http:status,code,attempt:index+1,
+      durationMs:Date.now()-started,...truncation});
     onAttempt?.({model,code,...(status!=null?{http:status}:{})});
     if (!next) break;
     if (onStatusUpdate) {

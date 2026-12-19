@@ -71,3 +71,45 @@ test('logger rejects arbitrary fields and invalid route values',t=>{
   logModelRouting({route:'SECRET',event:'failed'});
   assert.deepEqual(printed,[['[OpenRouter]',{route:'chat',event:'failed',http:502,code:'UPSTREAM'}]]);
 });
+
+test('truncated replies log only the operation and numeric token counters',async t=>{
+  const printed=[];
+  let calls=0;
+  t.mock.method(console,'warn',(...args)=>{printed.push(args);});
+  t.mock.method(console,'info',(...args)=>{printed.push(args);});
+  t.mock.method(globalThis,'fetch',async (_url,options)=>{
+    const wire=JSON.parse(options.body);
+    assert.equal(wire.max_tokens,512);
+    assert.equal('operation' in wire,false);
+    return ++calls===1 ? response(200,{
+      choices:[{finish_reason:'length',message:{content:'PRIVATE_PARTIAL',reasoning:'PRIVATE_REASONING'}}],
+      usage:{completion_tokens:512,completion_tokens_details:{reasoning_tokens:500}},
+    }) : response(200,good);
+  });
+  const result=await run({operation:'entry_signal',request:{max_tokens:512}});
+  assert.equal(result.value,'verdict');
+  assert.equal(calls,2);
+  const retry=printed[0][1];
+  assert.equal(retry.code,'TRUNCATED');
+  assert.equal(retry.operation,'entry_signal');
+  assert.deepEqual([retry.max_tokens,retry.completion_tokens,retry.reasoning_tokens],[512,512,500]);
+  assert.equal('max_tokens' in printed[1][1],false);
+  assert.doesNotMatch(JSON.stringify(printed),/PRIVATE_PARTIAL|PRIVATE_REASONING|test-private-key/);
+});
+
+test('truncation logging omits missing or malformed usage and unrecognized operations',async t=>{
+  const printed=[];
+  t.mock.method(console,'warn',(...args)=>{printed.push(args);});
+  t.mock.method(globalThis,'fetch',async()=>response(200,{
+    choices:[{finish_reason:'length',message:{content:'partial'}}],
+    usage:{completion_tokens:'PRIVATE_VALUE'},
+  }));
+  await assert.rejects(run({operation:'PRIVATE_OPERATION',
+    models:['test/old:free'],request:{max_tokens:100}}),error=>error.codes[0]==='TRUNCATED');
+  const logged=printed[0][1];
+  assert.equal(logged.max_tokens,100);
+  assert.equal('completion_tokens' in logged,false);
+  assert.equal('reasoning_tokens' in logged,false);
+  assert.equal('operation' in logged,false);
+  assert.doesNotMatch(JSON.stringify(logged),/PRIVATE/);
+});

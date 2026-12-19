@@ -71,9 +71,9 @@ export class AIService {
    * @returns {Promise<{ choices?: unknown[], error?: unknown }>}
    */
   async chatWithModelFallback(opts, onStatusUpdate) {
-    const { messages, max_tokens=512, temperature=0.7, response_format, signal } = opts;
+    const { messages, max_tokens=512, temperature=0.7, response_format, signal, operation='chat' } = opts;
     const {body}=await routeOpenRouter({
-      route:'chat', apiUrl:this.apiUrl, apiKey:this.apiKey, models:this.models ?? await getOpenRouterFreeModels(),
+      route:'chat', operation, apiUrl:this.apiUrl, apiKey:this.apiKey, models:this.models ?? await getOpenRouterFreeModels(),
       signal, onStatusUpdate,
       request:{messages,max_tokens,temperature,...(response_format?{response_format}:{})},
     });
@@ -93,6 +93,7 @@ export class AIService {
 
     try {
       const data = await this.chatWithModelFallback({
+        operation:'order_advice',
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 100,
         temperature: 0.7,
@@ -139,6 +140,7 @@ ${buyText}
 
     try {
       const data = await this.chatWithModelFallback({
+        operation:'portfolio_advice',
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 1500,
         temperature: 0.7,
@@ -212,6 +214,7 @@ ${newsSummary}
 
     try {
       const data = await this.chatWithModelFallback({
+        operation:'entry_signal',
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 100000,
         temperature: 0.35,
@@ -456,6 +459,7 @@ ${newsBlock}
 
     try {
       const data = await this.chatWithModelFallback({
+        operation:'discovered_token',
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 50000,
         temperature: 0.4,
@@ -520,6 +524,7 @@ SL в сигнале: ${ctx.hasSl ? 'да' : 'нет'}
 
     try {
       const data = await this.chatWithModelFallback({
+        operation:'signal_narrative',
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 20020,
         temperature: 0.45,
@@ -557,6 +562,7 @@ ${JSON.stringify({
 
     try {
       const data = await this.chatWithModelFallback({
+        operation:'trade_behavior',
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 700,
         temperature: 0.2,
@@ -611,6 +617,7 @@ ${pastPosts.map((post, index) => `${index + 1}. ${String(post).slice(0, 700)}`).
 }`;
 
     const data = await this.chatWithModelFallback({
+      operation:'autoposting',
       messages: [{ role: 'system', content: prompt }],
       max_tokens: 30000,
       temperature: 0.6,
@@ -632,6 +639,7 @@ ${pastPosts.map((post, index) => `${index + 1}. ${String(post).slice(0, 700)}`).
     const prompt = `Ты аналитик крипторынка. Оцени только приведенные новости за последние часы и объясни, как они могут повлиять на крипторынок и ${ticker || 'анализируемый актив'} в ближайшей перспективе. Не утверждай причинность, если посты ее не подтверждают. Отдельно укажи, за какими инструментами или событиями стоит наблюдать для уточнения картины. Ответ строго по-русски и только JSON: {"main verdict":"одно короткое предложение","description verdict":"обоснование и что мониторить"}.\n\nНовости:\n${JSON.stringify(posts.map(post => ({ date: post.date, channel: post.channel, text: post.text })), null, 2)}`;
     try {
       const data = await this.chatWithModelFallback({
+        operation:'signal_news',
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 900,
         temperature: 0.25,
@@ -670,6 +678,7 @@ ${channels.join(', ') || 'unknown'}
 ${posts.map((post, index) => `${index + 1}. [${post.channel}] ${String(post.text || '').slice(0, 1200)}`).join('\n\n').slice(0, 18000)}`;
 
     const data = await this.chatWithModelFallback({
+      operation:'research_summary',
       messages: [{ role: 'user', content: prompt }],
       max_tokens: 1200,
       temperature: 0.35,
@@ -697,6 +706,7 @@ ${posts.map((post, index) => `${index + 1}. [${post.channel}] ${String(post.text
 ${JSON.stringify(posts, null, 2)}`;
 
     const data = await this.chatWithModelFallback({
+      operation:'post_style',
       messages: [{ role: 'system', content: prompt }],
       max_tokens: 15000,
       temperature: 0.5,
@@ -745,6 +755,7 @@ ${JSON.stringify(newsArray, null, 2)}
 }`;
 
     const data = await this.chatWithModelFallback({
+      operation:'generated_news',
       messages: [{ role: 'system', content: prompt }],
       max_tokens: 3000,
       temperature: 0.7,

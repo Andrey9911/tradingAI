@@ -53,7 +53,7 @@ export function createExtensionApiRouter(bot) {
       const saved = await readVisionModels();
       const models = saved.activeModels.length ? saved.activeModels : (await searchVisionModels()).models.map((model) => model.id);
       const {value:verdict,model}=await routeOpenRouter({
-        route:'vision',apiKey,models,
+        route:'vision',operation:'extension_vision',apiKey,models,
         request:{messages:[{role:'user',content:[
           {type:'text',text:`Проанализируй только видимую торговую диаграмму ${ticker ? `для ${ticker}` : ''}. Кратко на русском: тренд, ключевые уровни, паттерны, риск и нейтральный вердикт. Не давай финансовых гарантий.`},
           {type:'image_url',image_url:{url:image}},
