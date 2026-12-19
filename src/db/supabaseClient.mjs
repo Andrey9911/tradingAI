@@ -5,15 +5,20 @@ import { makeOpenPositionStore } from './openPositionStore.mjs';
 
 const SUPABASE_PROJECT_URL = 'https://yldduejqtssziidpgksu.supabase.co';
 
-export const supabase = createClient(SUPABASE_PROJECT_URL, process.env.SUPABASE_ANON_KEY);
+const sharedKey = process.env.SUPABASE_ANON_KEY?.trim();
+const sharedClientUsesServerKey = sharedKey?.startsWith('sb_secret_') && sharedKey.length > 'sb_secret_'.length;
+export const supabase = createClient(SUPABASE_PROJECT_URL, sharedKey);
 
-/** The position tables are private. Never fall back to the public signals client. */
+/** Reuse the existing server client when its historical env name holds a secret. */
 export function createOpenPositionStore(env = process.env, clientFactory = createClient) {
   if (env.POSITION_MONITOR_ENABLED !== 'true') return null;
 
+  // This is the same client already used by signals and settings, not a browser client.
+  if (sharedClientUsesServerKey) return makeOpenPositionStore(supabase);
+
   const key = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  if (!key || key === env.SUPABASE_ANON_KEY?.trim() || key.startsWith('sb_publishable_')) {
-    throw new Error('Для записи позиций нужен серверный ключ SUPABASE_SERVICE_ROLE_KEY');
+  if (!key || key === sharedKey || key === env.SUPABASE_ANON_KEY?.trim() || key.startsWith('sb_publishable_')) {
+    throw new Error('Для записи позиций нужен серверный ключ: sb_secret_ в текущем серверном клиенте или SUPABASE_SERVICE_ROLE_KEY');
   }
 
   const client = clientFactory(SUPABASE_PROJECT_URL, key, {

@@ -172,3 +172,31 @@ test('position store uses the shared Supabase project and never falls back to a 
   await store.reconcile('owner','account',[raw]);
   assert.equal(calls,1);
 });
+
+test('existing server client writes snapshots and opens without a second key',async t=>{
+  const originalKey=process.env.SUPABASE_ANON_KEY;
+  process.env.SUPABASE_ANON_KEY='sb_secret_offline-test';
+  let db;
+  try { db=await import('../src/db/supabaseClient.mjs?existing-server-key'); }
+  finally {
+    if (originalKey===undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY=originalKey;
+  }
+  const writes=[];
+  t.mock.method(db.supabase,'rpc',async (name,params)=>{
+    writes.push([name,params.p_owner,params.p_account,params.p_rows[0].symbol]);
+    return {data:null,error:null};
+  });
+  t.mock.method(db.supabase,'from',name=>({upsert:async (row,options)=>{
+    writes.push([name,row.owner_id,row.account_ref,row.symbol,options.onConflict]);
+    return {data:null,error:null};
+  }}));
+  const env={POSITION_MONITOR_ENABLED:'true'};
+  const store=db.createOpenPositionStore(env,()=>assert.fail('must reuse existing client'));
+  await store.reconcile('owner','account',[raw]);
+  await store.upsert('owner','account',raw);
+  assert.deepEqual(writes,[
+    ['reconcile_open_positions','owner','account','BTCUSDT'],
+    ['open_positions','owner','account','BTCUSDT','owner_id,account_ref,symbol,position_idx,side'],
+  ]);
+});
