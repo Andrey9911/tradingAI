@@ -1,5 +1,5 @@
 ---
-name: Dynamic Status Updates (Telegram Bot)
+name: telegram-dynamic-status
 description: Инструкция и эталонный скилл по динамическому обновлению статусного сообщения в Telegram-боте (метод updateStatus) во время длинных асинхронных операций.
 ---
 
