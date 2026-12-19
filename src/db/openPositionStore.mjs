@@ -1,4 +1,3 @@
-import { createClient } from '@supabase/supabase-js';
 import { positive } from '../services/openPositionRules.mjs';
 
 export function normalizePosition(raw) {
@@ -28,15 +27,7 @@ function unwrap({data,error}) {
   return data;
 }
 
-export function createOpenPositionStore(env = process.env) {
-  if (env.POSITION_MONITOR_ENABLED !== 'true') return null;
-  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY ||
-      env.SUPABASE_SERVICE_ROLE_KEY === env.SUPABASE_ANON_KEY) {
-    throw new Error('Для мониторинга нужны SUPABASE_URL и серверный ключ SUPABASE_SERVICE_ROLE_KEY');
-  }
-  const client = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
-    auth:{persistSession:false,autoRefreshToken:false},
-  });
+export function makeOpenPositionStore(client) {
   const scoped = (owner,account) => client.from('open_positions').select('*').eq('owner_id',owner).eq('account_ref',account);
   return {
     async reconcile(owner,account,raw) {

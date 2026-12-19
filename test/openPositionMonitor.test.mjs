@@ -138,3 +138,37 @@ test('the existing signal prompt receives historical patterns only when supplied
   assert.match(prompts[0],/sentinel-historical-test/);
   assert.doesNotMatch(prompts[1],/Исторические гипотезы о поведении/);
 });
+
+test('position store uses the shared Supabase project and never falls back to a public key',async ()=>{
+  const originalKey=process.env.SUPABASE_ANON_KEY;
+  process.env.SUPABASE_ANON_KEY ||= 'offline-test-anon';
+  let db;
+  try { db=await import('../src/db/supabaseClient.mjs'); }
+  finally {
+    if (originalKey===undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY=originalKey;
+  }
+  const {supabase,createOpenPositionStore}=db;
+  let calls=0;
+  const fake=(url,key,options)=>{
+    calls++;
+    assert.equal(url,supabase.supabaseUrl);
+    assert.equal(key,'offline-test-server-key');
+    assert.equal(options.auth.persistSession,false);
+    return {rpc:async (name,params)=>{
+      assert.equal(name,'reconcile_open_positions');
+      assert.equal(params.p_owner,'owner');
+      assert.equal(params.p_rows[0].take_profit,92);
+      return {data:null,error:null};
+    }};
+  };
+  assert.equal(createOpenPositionStore({},fake),null);
+  for (const key of [undefined,'anon-test','sb_publishable_test'])
+    assert.throws(()=>createOpenPositionStore({POSITION_MONITOR_ENABLED:'true',
+      SUPABASE_ANON_KEY:'anon-test',SUPABASE_SERVICE_ROLE_KEY:key},fake),/SUPABASE_SERVICE_ROLE_KEY/);
+  assert.equal(calls,0);
+  const store=createOpenPositionStore({POSITION_MONITOR_ENABLED:'true',
+    SUPABASE_SERVICE_ROLE_KEY:'offline-test-server-key'},fake);
+  await store.reconcile('owner','account',[raw]);
+  assert.equal(calls,1);
+});

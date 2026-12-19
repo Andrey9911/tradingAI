@@ -1,4 +1,4 @@
-import { createOpenPositionStore } from '../db/openPositionStore.mjs';
+import { createOpenPositionStore } from '../db/supabaseClient.mjs';
 /**
  * Обрабатывает запуск анализа поведения из Telegram и связывает Bybit,
  * детерминированный расчёт, AI-пояснение и форматированный отчёт.

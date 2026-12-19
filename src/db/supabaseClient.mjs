@@ -1,13 +1,27 @@
 import { createClient } from '@supabase/supabase-js';
 import 'dotenv/config.js';
 import { LocalSignalStore } from './localSignalStore.mjs';
+import { makeOpenPositionStore } from './openPositionStore.mjs';
 
+const SUPABASE_PROJECT_URL = 'https://yldduejqtssziidpgksu.supabase.co';
 
+export const supabase = createClient(SUPABASE_PROJECT_URL, process.env.SUPABASE_ANON_KEY);
 
-export const supabase = createClient(
-  "https://yldduejqtssziidpgksu.supabase.co",
-  process.env.SUPABASE_ANON_KEY
-);
+/** The position tables are private. Never fall back to the public signals client. */
+export function createOpenPositionStore(env = process.env, clientFactory = createClient) {
+  if (env.POSITION_MONITOR_ENABLED !== 'true') return null;
+
+  const key = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!key || key === env.SUPABASE_ANON_KEY?.trim() || key.startsWith('sb_publishable_')) {
+    throw new Error('Для записи позиций нужен серверный ключ SUPABASE_SERVICE_ROLE_KEY');
+  }
+
+  const client = clientFactory(SUPABASE_PROJECT_URL, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  return makeOpenPositionStore(client);
+}
+
 const signalStore = new LocalSignalStore({ client: supabase });
 export function ensureSignalDatabaseConnection() { return signalStore.ensureConnection(); }
 

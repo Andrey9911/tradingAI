@@ -1,4 +1,4 @@
-import { createOpenPositionStore } from '../db/openPositionStore.mjs';
+import { createOpenPositionStore } from '../db/supabaseClient.mjs';
 import { BybitService } from './bybitService.mjs';
 import { AIService } from './aiService.mjs';
 import { makePositionAlertWorker, makePositionMarketReader } from './openPositionWorker.mjs';
@@ -78,7 +78,8 @@ export async function startBybitPositionMonitor(ctx) {
       if (event!=='CLOSE') await store.upsert(owner,account,current);
     } : undefined,
     onConnected: async seededCount => {
-      await ctx.api.sendMessage(ctx.chat.id, `Соединение с Bybit включено. Открытых позиций в кэше: ${seededCount}.`);
+      await ctx.api.sendMessage(ctx.chat.id, `Соединение с Bybit включено. Открытых позиций в кэше: ${seededCount}. ` +
+        (store ? "Снимок записан в Supabase." : "Запись в Supabase выключена (POSITION_MONITOR_ENABLED)."));
     },
     onOpen: async position => {
       const ticker = String(position.symbol || '').replace(/USDT$/i, '');
