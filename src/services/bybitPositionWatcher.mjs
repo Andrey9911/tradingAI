@@ -14,6 +14,7 @@ function positionSnapshot(position) {
   return {
     size: Number.parseFloat(position.size || '0') || 0,
     stopLoss: position.stopLoss || '',
+    takeProfit: position.takeProfit || '',
     side: position.side || '',
     entryPrice: position.avgPrice || position.entryPrice || '',
     symbol: position.symbol,
@@ -29,6 +30,8 @@ export class BybitPositionWatcher {
     onOpen,
     onClose,
     onUpdate,
+    onSnapshot,
+    onPersist,
     onConnected,
     onError,
     restClient,
@@ -44,6 +47,9 @@ export class BybitPositionWatcher {
     this.onOpen = onOpen;
     this.onClose = onClose;
     this.onUpdate = onUpdate;
+    this.onSnapshot = onSnapshot;
+    this.onPersist = onPersist;
+    this.eventQueue = Promise.resolve();
     this.onConnected = onConnected;
     this.onError = onError;
     this.WebSocketImpl = WebSocketImpl;
@@ -68,20 +74,42 @@ export class BybitPositionWatcher {
     this.positions.clear();
     for (const position of initialList) {
       const snapshot = positionSnapshot(position);
-      if (snapshot.size > 0) this.positions.set(positionKey(position), snapshot);
+      if (snapshot.size > 0) this.positions.set(positionKey(position), {...snapshot,raw:position,stamp:Number(position.updatedTime)||0});
     }
   }
 
+  enqueue(fn) {
+    const next = this.eventQueue.then(fn);
+    this.eventQueue = next.catch(() => {});
+    return next;
+  }
+
   async syncPositions() {
-    const response = await this.restClient.getPositionInfo({
-      category: 'linear',
-      settleCoin: 'USDT',
+    return this.enqueue(async () => {
+      const seen = new Set();
+      const rows = [];
+      let cursor = '';
+      do {
+        const response = await this.restClient.getPositionInfo({
+          category:'linear', settleCoin:'USDT', limit:200, ...(cursor ? {cursor} : {}),
+        });
+        if (response?.retCode !== 0 || !Array.isArray(response.result?.list)) {
+          throw new Error(response?.retMsg || 'Не удалось загрузить открытые позиции Bybit');
+        }
+        for (const row of response.result.list) {
+          if (row.size == null || String(row.size).trim() === '' ||
+              !Number.isFinite(Number(row.size)) || Number(row.size)<0) throw new Error('Некорректный снимок Bybit');
+          if (Number(row.size)>0) rows.push(row);
+        }
+        cursor = response.result.nextPageCursor || '';
+        if (cursor && seen.has(cursor)) throw new Error('Bybit вернул повторный курсор');
+        seen.add(cursor);
+        if (seen.size > 100) throw new Error('Превышено число страниц открытых позиций');
+      } while (cursor);
+      await this.onSnapshot?.(rows);
+      this.seedPositions(rows);
+      return this.positions.size;
     });
-    if (response.retCode !== 0) {
-      throw new Error(response.retMsg || 'Не удалось загрузить открытые позиции Bybit');
-    }
-    this.seedPositions(response.result?.list || []);
-    return this.positions.size;
   }
 
   async connect() {
@@ -113,28 +141,35 @@ export class BybitPositionWatcher {
   }
 
   async handlePositionEvent(position) {
+    if (position.size == null || String(position.size).trim() === '' ||
+        !Number.isFinite(Number(position.size)) || Number(position.size)<0) return null;
     const key = positionKey(position);
-    const previous = this.positions.get(key) || { size: 0, stopLoss: '' };
-    const current = positionSnapshot(position);
-
-    if (previous.size === 0 && current.size > 0) {
-      this.positions.set(key, current);
-      await this.onOpen?.(position, current);
-      return 'OPEN';
-    }
-    if (previous.size > 0 && current.size === 0) {
+    const previous = this.positions.get(key);
+    const stamp = Number(position.updatedTime) || 0;
+    if (stamp && previous?.stamp && stamp < previous.stamp) return null;
+    const raw = {...previous?.raw, ...position};
+    const current = {...positionSnapshot(raw), raw, stamp:stamp || previous?.stamp || 0};
+    const flipped = previous?.side && current.side && previous.side !== current.side;
+    if (current.size === 0 && previous?.size > 0) {
+      await this.onPersist?.('CLOSE',raw,previous.raw);
       this.positions.delete(key);
-      await this.onClose?.(position, previous);
+      await this.onClose?.(position,previous);
       return 'CLOSE';
     }
-    if (current.size > 0 && (current.size !== previous.size || current.stopLoss !== previous.stopLoss)) {
-      this.positions.set(key, current);
-      const event = current.size > previous.size
-        ? 'ADD'
-        : current.size < previous.size
-          ? 'PARTIAL_CLOSE'
-          : 'SL_UPDATED';
-      await this.onUpdate?.(position, previous, event);
+    if (current.size > 0 && (!previous || flipped)) {
+      await this.onPersist?.(flipped ? 'FLIP' : 'OPEN',raw,previous?.raw);
+      this.positions.set(key,current);
+      await this.onOpen?.(raw,current);
+      return flipped ? 'FLIP' : 'OPEN';
+    }
+    if (current.size > 0) {
+      const event = current.size > previous.size ? 'ADD' : current.size < previous.size ? 'PARTIAL_CLOSE'
+        : current.stopLoss !== previous.stopLoss ? 'SL_UPDATED'
+        : current.takeProfit !== previous.takeProfit ? 'TP_UPDATED'
+        : current.entryPrice !== previous.entryPrice ? 'ENTRY_UPDATED' : null;
+      if (event) await this.onPersist?.(event,raw,previous.raw);
+      this.positions.set(key,current);
+      if (event) await this.onUpdate?.(raw,previous,event);
       return event;
     }
     return null;
@@ -169,7 +204,9 @@ export class BybitPositionWatcher {
       this.#startPing();
     });
 
-    socket.on('message', raw => void this.#handleMessage(raw));
+    socket.on('message', raw => {
+      void this.enqueue(() => this.ws === socket ? this.#handleMessage(raw) : undefined);
+    });
     socket.on('close', () => {
       this.#stopPing();
       if (this.ws === socket) this.ws = null;

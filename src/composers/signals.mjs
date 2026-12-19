@@ -716,7 +716,7 @@ function extractFeatureValue(val, fallback = 'UNKNOWN') {
   return String(val);
 }
 
-export async function runUserSignalAnalysis(ctx, ticker, description, direction = null, type_coin) {
+export async function runUserSignalAnalysis(ctx, ticker, description, direction = null, type_coin, { behaviorPatterns } = {}) {
   const postedAt = signalChartTime(ctx);
   let keys;
   try {
@@ -871,6 +871,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
         volumeSpike,
       },
       technical_analysis: technicalAnalysis,
+      ...(behaviorPatterns === undefined ? {} : {behaviorPatterns}),
       technical_analysis_timeframes: taTimeframes,
       cex_analysis: {
         route: analysisRoute,

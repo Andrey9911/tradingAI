@@ -1,0 +1,140 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { BybitPositionWatcher } from '../src/services/bybitPositionWatcher.mjs';
+import { AIService } from '../src/services/aiService.mjs';
+import { normalizePosition,summarizeBehavior } from '../src/db/openPositionStore.mjs';
+import { evaluateOpenPosition,positionMarketContext } from '../src/services/openPositionRules.mjs';
+import { makePositionAlertWorker } from '../src/services/openPositionWorker.mjs';
+
+const raw={symbol:'BTCUSDT',positionIdx:0,side:'Sell',size:'1',avgPrice:'100',stopLoss:'0',takeProfit:'92',updatedTime:'123'};
+const hour=3600000;
+const stamp=30*hour+1000;
+const position={id:'p',...normalizePosition(raw)};
+
+test('zero SL means absent and missing TP means unknown',()=>{
+  assert.deepEqual([position.stop_loss,position.stop_loss_known,position.take_profit],[null,true,92]);
+  assert.equal(normalizePosition({...raw,takeProfit:undefined}).take_profit_known,false);
+});
+
+test('strict 5% threshold, LONG mirror, stale and invalid prices',()=>{
+  for (const [side,mark,at,kind] of [
+    ['SHORT',105,stamp,'QUIET'],['SHORT',105.01,stamp,'ENTRY_WARNING'],
+    ['LONG',95,stamp,'QUIET'],['LONG',94.99,stamp,'ENTRY_WARNING'],
+    ['SHORT',106,stamp-121000,'NO_DATA'],['SHORT',null,stamp,'NO_DATA'],
+  ]) assert.equal(evaluateOpenPosition({...position,side},mark,at,null,stamp).kind,kind);
+});
+
+test('closed candle and exact OI endpoints must align; missing volume baseline cannot fire',()=>{
+  const t=30*hour;
+  const candles=Array.from({length:21},(_,i)=>({t:t-(i+1)*hour,o:100,c:i?100:103,v:i?10:20,l:98,h:104}));
+  const oi=[{timestamp:t,openInterest:104},{timestamp:t-hour,openInterest:100}];
+  const get=(k=candles,o=oi)=>positionMarketContext(k,o,stamp);
+  assert.equal(get().relativeVolume,2);
+  assert.equal(evaluateOpenPosition(position,103,stamp,get(),stamp).kind,'EARLY_WARNING');
+  assert.equal(evaluateOpenPosition(position,103,stamp,get(candles,[oi[0],{...oi[1],timestamp:t-2*hour}]),stamp).kind,'QUIET');
+  assert.equal(evaluateOpenPosition(position,103,stamp,get(candles.slice(0,20)),stamp).kind,'QUIET');
+  assert.equal(evaluateOpenPosition(position,100,stamp,{...get(),price1h:0},stamp).kind,'QUIET');
+});
+
+test('support break requires a closed candle and mark still beyond support',()=>{
+  const market={end:30*hour,support:98,breakout:'DOWN',price1h:-2,relativeVolume:2};
+  assert.equal(evaluateOpenPosition(position,97,stamp,market,stamp).kind,'WATCH');
+  assert.equal(evaluateOpenPosition(position,99,stamp,market,stamp).kind,'QUIET');
+});
+
+test('all REST pages reconcile atomically; a failed second page never replaces snapshot',async()=>{
+  let seen=0;
+  const instance=new BybitPositionWatcher({apiKey:'x',apiSecret:'y',restClient:{
+    getPositionInfo:async ({cursor})=>cursor?{retCode:9}:{retCode:0,result:{list:[raw],nextPageCursor:'x'}},
+  },onSnapshot:()=>seen++});
+  await assert.rejects(instance.syncPositions());
+  assert.equal(seen,0);
+  instance.restClient.getPositionInfo=async ({cursor})=>({retCode:0,result:cursor
+    ?{list:[{...raw,symbol:'ETHUSDT'}]}:{list:[raw],nextPageCursor:'x'}});
+  assert.equal(await instance.syncPositions(),2);
+  assert.equal(seen,1);
+});
+
+test('open is persisted before AI; TP, entry correction, flip and close are visible; stale event ignored',async()=>{
+  const events=[];
+  const instance=new BybitPositionWatcher({apiKey:'x',apiSecret:'y',restClient:{},
+    onPersist:async e=>events.push('db:'+e),onOpen:async ()=>events.push('ai')});
+  assert.equal(await instance.handlePositionEvent(raw),'OPEN');
+  assert.equal(await instance.handlePositionEvent({...raw,takeProfit:'90',updatedTime:'124'}),'TP_UPDATED');
+  assert.equal(await instance.handlePositionEvent({...raw,takeProfit:'90',avgPrice:'102',updatedTime:'125'}),'ENTRY_UPDATED');
+  assert.equal(await instance.handlePositionEvent(raw),null);
+  assert.equal(await instance.handlePositionEvent({...raw,side:'Buy',updatedTime:'126'}),'FLIP');
+  assert.equal(await instance.handlePositionEvent({...raw,size:'0',updatedTime:'127'}),'CLOSE');
+  assert.deepEqual(events,['db:OPEN','ai','db:TP_UPDATED','db:ENTRY_UPDATED','db:FLIP','ai','db:CLOSE']);
+});
+
+test('failed persistence must not launch AI or advance cache',async()=>{
+  let opens=0, first=true;
+  const instance=new BybitPositionWatcher({apiKey:'x',apiSecret:'y',restClient:{},onOpen:()=>opens++,
+    onPersist:async()=>{if(first) {first=false;throw new Error('db unavailable');}}});
+  await assert.rejects(instance.handlePositionEvent(raw));
+  assert.equal(opens,0);
+  assert.equal(instance.positions.size,0);
+  assert.equal(await instance.handlePositionEvent(raw),'OPEN');
+});
+
+test('worker deduplicates, remembers threshold across restart, and re-arms below 4%',async()=>{
+  let mark=106;
+  const messages=[];
+  let state=null;
+  const config={list:async()=>[{...position,alert_kind:state}],sync:async()=>{},
+    quote:async()=>({mark,at:stamp}),context:async()=>null,pause:async()=>{},now:()=>stamp,
+    notify:async v=>messages.push(v),setAlert:async(_id,k)=>{state=k;},onError:e=>assert.fail(e.message)};
+  const a=makePositionAlertWorker(config);
+  await a.run();await a.run();
+  const b=makePositionAlertWorker(config);
+  await b.run();
+  mark=103;await b.run();
+  mark=106;await b.run();
+  assert.equal(messages.length,2);
+  assert.match(messages[0],/SL: не задан/);
+});
+
+test('hedged positions share market read; full hourly context cached',async()=>{
+  let quotes=0,contexts=0;
+  const worker=makePositionAlertWorker({list:async()=>[position,{...position,id:'other',side:'LONG'}],
+    sync:async()=>{},quote:async()=>{quotes++;return {mark:100,at:stamp};},
+    context:async()=>{contexts++;return {end:30*hour,price1h:0,oi1h:1};},
+    notify:async()=>assert.fail('unexpected alert'),pause:async()=>{},now:()=>stamp});
+  await worker.run();await worker.run();
+  assert.equal(quotes,2);
+  assert.equal(contexts,1);
+});
+
+test('history DTO excludes individual trades and AI rejects mismatched conclusions or paid-only routing',async t=>{
+  const patterns=summarizeBehavior({patterns:[{pattern_id:'pattern',name:'test',status:'hypothesis',evidence_trade_ids:['private-id']}]});
+  assert.equal(JSON.stringify(patterns).includes('private-id'),false);
+  let calls=0;
+  t.mock.method(globalThis,'fetch',async (_url,req)=>{
+    calls++;
+    const body=JSON.parse(req.body);
+    assert.equal(body.model,'known:free');
+    assert.match(body.messages[1].content,/behaviorPatterns/);
+    const response={kind:calls===1?'EARLY_WARNING':'WATCH',note:'Тест'};
+    return {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify(response)}}]})};
+  });
+  const ai=new AIService();ai.apiKey='fake';ai.models=['known:free'];
+  assert.equal(await ai.reviewOpenPosition({kind:'WATCH',behaviorPatterns:patterns}),null);
+  assert.equal(await ai.reviewOpenPosition({kind:'WATCH',behaviorPatterns:patterns}),'Тест');
+  ai.models=['paid/model'];
+  assert.equal(await ai.reviewOpenPosition({kind:'WATCH',behaviorPatterns:patterns}),null);
+  assert.equal(calls,2);
+});
+
+test('the existing signal prompt receives historical patterns only when supplied', async ()=>{
+  const ai=new AIService();
+  const prompts=[];
+  ai.chatWithModelFallback=async req=>{
+    prompts.push(req.messages.map(x=>x.content).join(' '));
+    return {choices:[{message:{content:'{"verdict":"ЖДАТЬ","riskLevel":"LOW","reason":"Нет подтверждения"}'}}]};
+  };
+  await ai.evaluateDiscoveredToken({ticker:'BTC',behaviorPatterns:[{id:'sentinel-historical-test'}]});
+  await ai.evaluateDiscoveredToken({ticker:'BTC'});
+  assert.match(prompts[0],/sentinel-historical-test/);
+  assert.doesNotMatch(prompts[1],/Исторические гипотезы о поведении/);
+});

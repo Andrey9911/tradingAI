@@ -1,3 +1,8 @@
+import { createOpenPositionStore } from '../db/openPositionStore.mjs';
+import { BybitService } from './bybitService.mjs';
+import { AIService } from './aiService.mjs';
+import { makePositionAlertWorker, makePositionMarketReader } from './openPositionWorker.mjs';
+import { positive } from './openPositionRules.mjs';
 import { BybitPositionWatcher } from './bybitPositionWatcher.mjs';
 import { getAssetType, runUserSignalAnalysis } from '../composers/signals.mjs';
 
@@ -19,7 +24,7 @@ function analysisContext(ctx) {
 }
 
 function formatOpen(position) {
-  const warning = position.stopLoss
+  const warning = positive(position.stopLoss)
     ? `Stop Loss: ${position.stopLoss}`
     : 'ВНИМАНИЕ: Stop Loss не задан.';
   return [
@@ -30,6 +35,7 @@ function formatOpen(position) {
     `Цена входа: ${value(position.avgPrice || position.entryPrice)}`,
     `Объём: ${value(position.size)}`,
     warning,
+    `Take Profit: ${positive(position.takeProfit) ?? "не задан или неизвестен"}`,
   ].join('\n');
 }
 
@@ -53,8 +59,24 @@ export function isBybitPositionMonitorRunning() {
 export async function startBybitPositionMonitor(ctx) {
   if (isBybitPositionMonitorRunning()) return false;
 
-  const monitor = { watcher: null, chatId: ctx.chat.id };
+  if (ctx.chat?.type !== 'private' || String(ctx.chat.id) !== String(ctx.from?.id)) {
+    throw new Error('Монитор позиций можно включить только в личном чате с ботом.');
+  }
+  const store = createOpenPositionStore();
+  const owner = String(ctx.from.id);
+  const testnet = process.env.BYBIT_TESTNET === 'true';
+  const account = (testnet ? 'testnet:' : 'mainnet:') + (process.env.POSITION_MONITOR_ACCOUNT_REF || 'primary');
+  const monitor = { watcher: null, chatId: ctx.chat.id, timer:null };
+  const notify = text=>ctx.api.sendMessage(ctx.chat.id,text);
+  const loadBehavior = () => store ? store.loadBehavior(owner) : Promise.resolve(null);
+  const optionalAI = process.env.POSITION_MONITOR_AI_ENABLED === 'true';
+  const onError = error=>console.error('[BybitPositionMonitor]',error.message);
   const watcher = new BybitPositionWatcher({
+    onSnapshot: store ? rows=>store.reconcile(owner,account,rows) : undefined,
+    onPersist: store ? async (event,current,previous) => {
+      if (event==='CLOSE' || event==='FLIP') await store.remove(owner,account,previous);
+      if (event!=='CLOSE') await store.upsert(owner,account,current);
+    } : undefined,
     onConnected: async seededCount => {
       await ctx.api.sendMessage(ctx.chat.id, `Соединение с Bybit включено. Открытых позиций в кэше: ${seededCount}.`);
     },
@@ -64,16 +86,16 @@ export async function startBybitPositionMonitor(ctx) {
       const description = [
         `${ticker} ${direction}`,
         `FUTURES entry ${position.avgPrice || position.entryPrice}`,
-        position.stopLoss ? `SL ${position.stopLoss}` : 'SL не задан',
+        positive(position.stopLoss) ? `SL ${position.stopLoss}` : 'SL не задан',
         `Leverage ${position.leverage || '—'}x`,
       ].join('\n');
-      void runUserSignalAnalysis(
-        analysisContext(ctx),
-        ticker,
-        description,
-        direction,
-        getAssetType(ticker),
-      ).catch(error => console.error('[BybitPositionMonitor] analysis:', error.message));
+      // Detached analysis cannot block ordered position events, and only starts after onPersist.
+      void (async () => {
+        const behaviorPatterns=store ? await loadBehavior().catch(()=>null) : undefined;
+        return runUserSignalAnalysis(
+          analysisContext(ctx), ticker, description, direction, getAssetType(ticker), {behaviorPatterns},
+        );
+      })().catch(error => console.error('[BybitPositionMonitor] analysis:', error.message));
       await ctx.api.sendMessage(ctx.chat.id, formatOpen(position));
     },
     onClose: async (position, previous) => {
@@ -87,13 +109,27 @@ export async function startBybitPositionMonitor(ctx) {
         }
       }, CLOSE_PNL_DELAY_MS);
     },
-    onError: error => console.error('[BybitPositionMonitor]', error.message),
+    onError,
   });
 
   monitor.watcher = watcher;
   activeMonitor = monitor;
   try {
     await watcher.connect();
+    if (store && activeMonitor===monitor) {
+      const bybit=new BybitService();
+      // Use the watcher transport so the account's testnet choice is also used for quotes.
+      bybit.client=watcher.restClient;
+      const worker=makePositionAlertWorker({
+        ...makePositionMarketReader(bybit),
+        list:()=>store.list(owner,account), sync:()=>watcher.syncPositions(),
+        setAlert:(id,kind)=>store.setAlert(owner,account,id,kind),
+        active:()=>activeMonitor===monitor, notify, loadBehavior, onError,
+        explain:optionalAI ? payload=>new AIService().reviewOpenPosition(payload) : null,
+      });
+      monitor.timer=setInterval(()=>void worker.run(),worker.intervalMs);
+      void worker.run();
+    }
     return true;
   } catch (error) {
     if (activeMonitor === monitor) activeMonitor = null;
@@ -103,6 +139,7 @@ export async function startBybitPositionMonitor(ctx) {
 }
 
 export function stopBybitPositionMonitor() {
+  clearInterval(activeMonitor?.timer);
   activeMonitor?.watcher?.stop();
   activeMonitor = null;
 }

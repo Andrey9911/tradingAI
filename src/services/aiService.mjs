@@ -105,12 +105,39 @@ function createFallbackAnalysis(riskLevel, reason) {
   };
 }
 
+const openPositionReviewSchema = z.strictObject({
+  kind: z.enum(['EARLY_WARNING','WATCH']),
+  note: z.string().trim().min(1).max(280),
+});
+
 export class AIService {
   constructor() {
     this.apiUrl = 'https://openrouter.ai/api/v1/chat/completions';
     this.apiKey = process.env.OPENROUTER_API_KEY;
     this.models = parseModelsFromEnv() ?? OPENROUTER_FREE_MODELS;
     this.generatedPostsCache = {}; // In-Memory Cache для сгенерированных постов
+  }
+
+  async reviewOpenPosition(payload) {
+    const model=this.models.find(name=>name.endsWith(':free') || name==='openrouter/free');
+    if (!model || !this.apiKey) return null;
+    const instruction = 'Опиши по-русски, что отслеживать по уже открытой позиции. ' +
+      'Не меняй kind, не выдумывай числа и не давай команд покупать, продавать или менять стоп. ' +
+      'Психологические паттерны — исторические гипотезы, не рыночный сигнал. ' +
+      'Ответ: JSON {"kind":"EARLY_WARNING или WATCH","note":"до 280 символов"}.';
+    try {
+      const response=await fetch(this.apiUrl,{
+        method:'POST', signal:AbortSignal.timeout(8000),
+        headers:{'Content-Type':'application/json',Authorization:`Bearer ${this.apiKey}`},
+        body:JSON.stringify({model,max_tokens:160,temperature:0.1,
+          messages:[{role:'system',content:instruction},{role:'user',content:JSON.stringify(payload)}]}),
+      });
+      if (!response.ok) return null;
+      const choice=(await response.json())?.choices?.[0];
+      if (!choice || choice.finish_reason==='length') return null;
+      const result=openPositionReviewSchema.safeParse(JSON.parse(choice.message?.content));
+      return result.success && result.data.kind===payload.kind ? result.data.note : null;
+    } catch { return null; }
   }
 
   /**
@@ -549,6 +576,11 @@ ${newsBlock}
     if (isSignalAnalysis) {
       prompt += `\nCEX timeframes: ${JSON.stringify(input.technical_analysis_timeframes || {}, null, 2)}\nBybit completeness and public data: ${JSON.stringify(input.cex_analysis || {}, null, 2)}\nBTC correlation context: ${JSON.stringify(input.btcCorrelation || null, null, 2)}\n`;
       prompt += '\nBTC correlation rules: HIGH (pearson >= 0.70) means BTC is a major market factor and should be checked against the token direction; MEDIUM (0.40 <= pearson < 0.70) means BTC is one factor among several; LOW (pearson < 0.40) means BTC must not determine the token direction, but BTC regime, volatility, momentum and market stress remain context. Beta is statistical sensitivity, not a forecast and must never be converted directly into a trading signal.\n';
+      if (input.behaviorPatterns !== undefined) {
+        prompt += '\nИсторические гипотезы о поведении (не метрики рынка): ' +
+          JSON.stringify(input.behaviorPatterns) +
+          '. null означает, что свежий отчёт недоступен. Учитывай только как напоминание о дисциплине.\n';
+      }
       if (input.cex_analysis?.route === 'CEX_ONLY') {
         prompt += '\nThis is a Bybit-only analysis. Do not mention DEX or on-chain data. Do not claim RSI, levels, patterns, order-book imbalance, volume, funding, or recent-trade pressure unless the corresponding supplied value is present and non-null. If CEX completeness is low, prefer WAIT and explicitly state insufficient data.\n';
       }

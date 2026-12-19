@@ -1,3 +1,4 @@
+import { createOpenPositionStore } from '../db/openPositionStore.mjs';
 /**
  * Обрабатывает запуск анализа поведения из Telegram и связывает Bybit,
  * детерминированный расчёт, AI-пояснение и форматированный отчёт.
@@ -65,6 +66,10 @@ export async function runTradeBehaviorAnalysis(ctx) {
     const rawTrades = enrichClosedPositionsWithHistory(closedPositions, executions, transactions);
     const marketHistory = await loadMarketHistory(bybit, rawTrades);
     const report = analyzeTradeBehavior(rawTrades, marketHistory);
+    if (ctx.chat?.type === 'private' && ctx.chat.id === ctx.from.id) {
+      try { await createOpenPositionStore()?.saveBehavior(String(ctx.from.id),report); }
+      catch (error) { console.error('[Position behavior snapshot]', error.message); }
+    }
     const aiNarrative = await new AIService().explainTradeBehaviorPatterns(report);
     const messages = formatTradeBehaviorReport(report, aiNarrative);
     await ctx.api.deleteMessage(progress.chat.id, progress.message_id).catch(() => {});
