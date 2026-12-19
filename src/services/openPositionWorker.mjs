@@ -38,17 +38,87 @@ export function makePositionMarketReader(bybit, now=Date.now) {
   };
 }
 
+function boundedWork(task, signal) {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  let onAbort;
+  const cancelled = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, {once:true});
+  });
+  return Promise.race([Promise.resolve().then(task),cancelled])
+    .finally(() => signal.removeEventListener('abort',onAbort));
+}
+
 export function makePositionAlertWorker({list,sync,quote,context,notify,explain,loadBehavior,setAlert=async()=>{},
-  now=Date.now, pause=delay, onError=console.error, active=()=>true}) {
+  now=Date.now, pause=delay, onError=console.error, active=()=>true,
+  reportVerdict, isPositionOpen=()=>true, verdictTimeoutMs=25000}) {
   const seen=new Map();
   const markets=new Map();
   const retryAfter=new Map();
   let lastSyncHour=null;
   let busy=false;
   let analysis=null;
+  let stopped=false;
+  let controller=null;
+  const verdicts=[];
+  const current=({position,kind}) => !stopped && active() && seen.get(position.id)===kind && isPositionOpen(position);
+
+  function enqueueVerdict(job) {
+    if (!explain || !current(job)) return;
+    const index=verdicts.findIndex(x=>x.position.id===job.position.id);
+    if (index!==-1) verdicts.splice(index,1);
+    if (job.kind==='ENTRY_WARNING') {
+      // Run urgent verdicts ahead of softer notes, preserving their arrival order.
+      const softer=verdicts.findIndex(x=>x.kind!=='ENTRY_WARNING');
+      verdicts.splice(softer===-1 ? verdicts.length : softer,0,job);
+    } else if (verdicts.length < 20) verdicts.push(job);
+    if (analysis) return;
+    analysis=(async () => {
+      while (!stopped && active() && verdicts.length) {
+        const next=verdicts.shift();
+        if (!current(next)) continue;
+        const {position,kind,symbol,q,market,adversePct} = next;
+        controller=new AbortController();
+        const local=controller;
+        const run=async () => {
+          const timer=setTimeout(()=>local.abort(new Error('position verdict timeout')),verdictTimeoutMs);
+          try {
+            if (!current(next)) return 'Анализ отменён: состояние позиции изменилось.';
+            if (now()-q.at>120000) return 'Вердикт недоступен: котировка устарела. Предупреждение относится к моменту срабатывания.';
+            const cached=markets.get(symbol);
+            const snapshot=market ?? (cached?.end===Math.floor(now()/HOUR)*HOUR ? cached : null);
+            const [m,patterns]=await boundedWork(()=>Promise.all([
+              snapshot ?? settled(Promise.resolve().then(()=>context(symbol)),null),
+              settled(Promise.resolve().then(()=>loadBehavior?.()),null),
+            ]),local.signal);
+            if (!current(next)) return 'Анализ отменён: состояние позиции изменилось.';
+            const summary=await boundedWork(()=>explain({kind,symbol,
+              market:{ ...m, mark:q.mark, markAt:q.at, fundingRate:q.fundingRate },
+              position:{side:position.side,entryPrice:position.entry_price, adversePct,
+                stopLoss:position.stop_loss,stopLossKnown:position.stop_loss_known,
+                takeProfit:position.take_profit,takeProfitKnown:position.take_profit_known},
+              behaviorPatterns:patterns}, {signal:local.signal}),local.signal);
+            if (!current(next)) return 'Анализ отменён: состояние позиции изменилось.';
+            return summary || 'Вердикт недоступен: модель не вернула надёжный ответ. Предупреждение остаётся в силе.';
+          } catch {
+            if (!current(next)) return 'Анализ отменён: состояние позиции изменилось.';
+            return 'Вердикт недоступен: не удалось завершить анализ вовремя. Предупреждение остаётся в силе.';
+          } finally { clearTimeout(timer); }
+        };
+        try {
+          if (kind==='ENTRY_WARNING' && reportVerdict) await reportVerdict({symbol,side:position.side,run});
+          else {
+            const summary=await run();
+            if (current(next)) await notify('Комментарий к '+symbol+': '+summary);
+          }
+        } catch(error) { onError(error); }
+        finally { controller=null; }
+      }
+    })().catch(onError).finally(() => { analysis=null; });
+  }
 
   async function run() {
-    if (busy || !active()) return;
+    if (busy || stopped || !active()) return;
     busy=true;
     try {
       const hour=Math.floor(now()/HOUR);
@@ -93,17 +163,9 @@ export function makePositionAlertWorker({list,sync,quote,context,notify,explain,
             ].join('\n');
             await notify(text);
             seen.set(position.id,kind);
+            // Saving the dedupe state must not stop an already delivered alert from getting a verdict.
+            enqueueVerdict({position,kind,symbol,q,market:m,adversePct});
             await setAlert(position.id,kind);
-            if (explain && kind!=='ENTRY_WARNING' && active() && !analysis) {
-              analysis=(async () => {
-              const patterns=await settled(loadBehavior(),null);
-              const summary=await settled(explain({kind,market:{...m,mark:q.mark,fundingRate:q.fundingRate},
-                position:{side:position.side,entryPrice:position.entry_price,stopLoss:position.stop_loss,
-                  stopLossKnown:position.stop_loss_known,takeProfit:position.take_profit,takeProfitKnown:position.take_profit_known},
-                behaviorPatterns:patterns}),null);
-              if (summary && active() && seen.get(position.id)===kind) await notify('Комментарий к '+symbol+': '+summary);
-              })().catch(onError).finally(()=> {analysis=null;});
-            }
           }
           const quick=new Map(group.map(p=>[p.id,evaluateOpenPosition(p,q.mark,q.at,null,now())]));
           for (const p of group) if (quick.get(p.id).kind==='ENTRY_WARNING') await send(p,quick.get(p.id));
@@ -124,5 +186,9 @@ export function makePositionAlertWorker({list,sync,quote,context,notify,explain,
     } catch (error) { onError(error); }
     finally { busy=false; }
   }
-  return {run, intervalMs:FIVE_MIN};
+  return {
+    run, intervalMs:FIVE_MIN,
+    drainVerdicts: () => analysis ?? Promise.resolve(),
+    stop() { stopped=true; verdicts.length=0; controller?.abort(); },
+  };
 }

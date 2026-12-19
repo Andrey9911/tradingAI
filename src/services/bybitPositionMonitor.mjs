@@ -1,3 +1,4 @@
+import { makeTelegramPositionVerdict } from './telegramPositionVerdict.mjs';
 import { createOpenPositionStore } from '../db/supabaseClient.mjs';
 import { BybitService } from './bybitService.mjs';
 import { AIService } from './aiService.mjs';
@@ -126,8 +127,14 @@ export async function startBybitPositionMonitor(ctx) {
         list:()=>store.list(owner,account), sync:()=>watcher.syncPositions(),
         setAlert:(id,kind)=>store.setAlert(owner,account,id,kind),
         active:()=>activeMonitor===monitor, notify, loadBehavior, onError,
-        explain:optionalAI ? payload=>new AIService().reviewOpenPosition(payload) : null,
+        explain:optionalAI ? (payload,options)=>new AIService().reviewOpenPosition(payload,options) : null,
+        reportVerdict:makeTelegramPositionVerdict(ctx.api,ctx.chat.id),
+        isPositionOpen:position=> {
+          const live=watcher.positions.get(`${position.symbol}_${position.position_idx}`);
+          return live?.size>0 && live.side===(position.side==='LONG'?'Buy':'Sell');
+        },
       });
+      monitor.worker=worker;
       monitor.timer=setInterval(()=>void worker.run(),worker.intervalMs);
       void worker.run();
     }
@@ -141,6 +148,7 @@ export async function startBybitPositionMonitor(ctx) {
 
 export function stopBybitPositionMonitor() {
   clearInterval(activeMonitor?.timer);
+  activeMonitor?.worker?.stop();
   activeMonitor?.watcher?.stop();
   activeMonitor = null;
 }
