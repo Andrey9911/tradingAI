@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { runUserSignalAnalysis } from './signals.mjs';
 import { supabase } from '../db/supabaseClient.mjs';
+import { readVisionModels, saveVisionModels, searchVisionModels } from '../services/extensionModels.mjs';
 
 function requireExtensionToken(req, res, next) {
   const expected = process.env.EXTENSION_API_TOKEN;
@@ -19,6 +20,18 @@ function botContext(bot, userId) {
 export function createExtensionApiRouter(bot) {
   const router = Router();
   router.use(requireExtensionToken);
+  router.get('/api/extension/models', async (_req, res) => {
+    try { res.json(await readVisionModels()); }
+    catch (error) { res.status(500).json({ message: error.message }); }
+  });
+  router.post('/api/extension/models/search', async (_req, res) => {
+    try { res.json(await searchVisionModels()); }
+    catch (error) { res.status(502).json({ message: error.message }); }
+  });
+  router.put('/api/extension/models', async (req, res) => {
+    try { res.json(await saveVisionModels(req.body?.activeModels)); }
+    catch (error) { res.status(400).json({ message: error.message }); }
+  });
   router.post('/api/extension/analyze', async (req, res) => {
     const userId = Number(process.env.OWNER_ID);
     const { ticker, description = '', direction = null, typeCoin = 'native', aiVerdict = '', macroData = null } = req.body || {};
@@ -34,27 +47,40 @@ export function createExtensionApiRouter(bot) {
       return res.status(400).json({ message: 'Нужен JPEG-снимок вкладки размером до 5 МБ.' });
     }
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 55_000);
-      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST', signal: controller.signal,
-        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: process.env.OPENROUTER_VISION_MODEL || 'qwen/qwen2.5-vl-72b-instruct:free',
-          messages: [{ role: 'user', content: [
-            { type: 'text', text: `Проанализируй только видимую торговую диаграмму ${ticker ? `для ${ticker}` : ''}. Кратко на русском: тренд, ключевые уровни, паттерны, риск и нейтральный вердикт. Не давай финансовых гарантий.` },
-            { type: 'image_url', image_url: { url: image } },
-          ] }], max_tokens: 700,
-        }),
-      });
-      clearTimeout(timer);
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) return res.status(502).json({ message: payload.error?.message || 'Vision API временно недоступен.' });
-      const verdict = payload.choices?.[0]?.message?.content;
-      if (!verdict) return res.status(502).json({ message: 'Vision API не вернул текстовый вердикт.' });
-      res.json({ verdict });
+      const saved = await readVisionModels();
+      const models = saved.activeModels.length ? saved.activeModels : (await searchVisionModels()).models.map((model) => model.id);
+      let lastError = 'Vision API не вернул текстовый вердикт.';
+      const deadline = AbortSignal.timeout(55_000);
+      for (const model of models) {
+        if (deadline.aborted) break;
+        let response;
+        try {
+          response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+            method: 'POST', signal: AbortSignal.any([deadline, AbortSignal.timeout(25000)]),
+            headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model,
+              messages: [{ role: 'user', content: [
+                { type: 'text', text: `Проанализируй только видимую торговую диаграмму ${ticker ? `для ${ticker}` : ''}. Кратко на русском: тренд, ключевые уровни, паттерны, риск и нейтральный вердикт. Не давай финансовых гарантий.` },
+                { type: 'image_url', image_url: { url: image } },
+              ] }], max_tokens: 700,
+            }),
+          });
+        } catch (error) {
+          lastError = `${model}: ${error.name === 'TimeoutError' ? 'таймаут' : 'сетевая ошибка'}`;
+          continue;
+        }
+        const payload = await response.json().catch(() => ({}));
+        const verdict = payload.choices?.[0]?.message?.content;
+        if (response.ok && !payload.error && typeof verdict === 'string' && verdict.trim()) return res.json({ verdict, model });
+        lastError = `${model}: ${payload.error?.message || `HTTP ${response.status}`}`;
+        if (response.ok) continue;
+        if ([401, 402, 400, 403].includes(response.status) || (response.status === 429 && !/provider|upstream|capacity/i.test(lastError))) break;
+        if (![404, 408, 429, 500, 502, 503, 504].includes(response.status)) break;
+      }
+      res.status(502).json({ message: lastError });
     } catch (error) {
-      res.status(502).json({ message: error.name === 'AbortError' ? 'Vision AI не ответил за 55 секунд.' : 'Не удалось запросить Vision AI.' });
+      res.status(502).json({ message: error.message || 'Не удалось запросить Vision AI.' });
     }
   });
   router.get('/api/extension/signals', async (req, res) => {
