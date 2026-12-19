@@ -1,7 +1,7 @@
 import { Composer, InlineKeyboard } from 'grammy';
 import { getTokenDiscoveryFilters } from '../services/tokenDiscoveryService.mjs';
 import { saveUserSettingsFromSession } from '../db/userSettingsService.mjs';
-import { OPENROUTER_FREE_MODELS } from '../services/aiService.mjs';
+import { readVisionModels, changeVisionModels } from '../services/extensionModels.mjs';
 import { RESEARCH_TELEGRAM_CHANNELS, setResearchTelegramChannels } from '../services/telegramScraperService.mjs';
 import {
   addWatchedChannel,
@@ -47,20 +47,26 @@ function parseNumber(input) {
   return Number.isFinite(num) ? num : NaN;
 }
 
-function buildModelsKeyboard() {
+function buildModelsKeyboard(models) {
   const keyboard = new InlineKeyboard().text('➕ Добавить', 'settings_models_add').row();
-  OPENROUTER_FREE_MODELS.forEach((model, index) => {
+  models.forEach((model, index) => {
     keyboard.text(model, `settings_model_${index}`).row();
   });
   return keyboard.text('◀️ Назад', 'settings_models_back');
 }
 
 async function showModelsMenu(ctx, edit = false) {
-  const options = { reply_markup: buildModelsKeyboard() };
-  if (edit && ctx.callbackQuery?.message) {
-    await ctx.editMessageText('<b>🤖 Модели OpenRouter</b>\n\nВыберите модель или добавьте новую.', { parse_mode: 'HTML', ...options });
-  } else {
-    await ctx.reply('<b>🤖 Модели OpenRouter</b>\n\nВыберите модель или добавьте новую.', { parse_mode: 'HTML', ...options });
+  try {
+    const { activeModels } = await readVisionModels();
+    ctx.session.openRouterMenuModels = activeModels;
+    const options = { reply_markup: buildModelsKeyboard(activeModels) };
+    const text = activeModels.length
+      ? '🤖 Модели OpenRouter\n\nЭтот список общий с расширением.'
+      : '🤖 Модели OpenRouter\n\nСписок пуст. Для текстовых запросов используется бесплатный роутер.';
+    if (edit && ctx.callbackQuery?.message) await ctx.editMessageText(text,options);
+    else await ctx.reply(text,options);
+  } catch {
+    await ctx.reply('Не удалось прочитать общий список моделей OpenRouter.');
   }
 }
 
@@ -166,20 +172,28 @@ settingsComposer.callbackQuery('settings_channels_back', async (ctx) => {
 });
 
 settingsComposer.callbackQuery(/^settings_model_(\d+)$/, async (ctx) => {
-  await ctx.answerCallbackQuery().catch(() => { });
+  await ctx.answerCallbackQuery().catch(() => {});
   const index = Number(ctx.match[1]);
-  if (!OPENROUTER_FREE_MODELS[index]) return showModelsMenu(ctx, true);
+  const model = ctx.session.openRouterMenuModels?.[index];
+  if (!model) return showModelsMenu(ctx,true);
+  ctx.session.openRouterDeleteModel = model;
   const keyboard = new InlineKeyboard()
-    .text('🗑 Удалить', `settings_model_delete_${index}`)
+    .text('🗑 Удалить', 'settings_model_delete_selected')
     .text('◀️ Назад', 'settings_model_back');
-  await ctx.editMessageText(`<b>Модель</b>\n<code>${OPENROUTER_FREE_MODELS[index]}</code>`, { parse_mode: 'HTML', reply_markup: keyboard });
+  await ctx.editMessageText(`Модель: ${model}`,{reply_markup:keyboard});
 });
 
-settingsComposer.callbackQuery(/^settings_model_delete_(\d+)$/, async (ctx) => {
-  await ctx.answerCallbackQuery('Модель удалена').catch(() => { });
-  const index = Number(ctx.match[1]);
-  if (index >= 0 && index < OPENROUTER_FREE_MODELS.length) OPENROUTER_FREE_MODELS.splice(index, 1);
-  await showModelsMenu(ctx, true);
+settingsComposer.callbackQuery('settings_model_delete_selected', async (ctx) => {
+  await ctx.answerCallbackQuery().catch(() => {});
+  const model=ctx.session.openRouterDeleteModel;
+  ctx.session.openRouterDeleteModel=null;
+  if (!model) return showModelsMenu(ctx,true);
+  try {
+    await changeVisionModels(items=>items.filter(id=>id!==model));
+    await showModelsMenu(ctx,true);
+  } catch (error) {
+    await ctx.reply(error.message);
+  }
 });
 
 settingsComposer.callbackQuery('settings_models_back', async (ctx) => {
@@ -243,16 +257,13 @@ settingsComposer.on('message:text', async (ctx, next) => {
 
   if (step === 'openrouterModelsAdd') {
     const models = text.split(/\s+/).filter(Boolean);
-    let added = 0;
-    for (const model of models) {
-      if (!OPENROUTER_FREE_MODELS.includes(model)) {
-        OPENROUTER_FREE_MODELS.push(model);
-        added += 1;
-      }
+    try {
+      await changeVisionModels(items=>[...new Set([...items,...models])]);
+      ctx.session.settingsStep=null;
+      return showModelsMenu(ctx);
+    } catch (error) {
+      return ctx.reply(`Модели не сохранены: ${error.message}`);
     }
-    ctx.session.settingsStep = null;
-    await ctx.reply(`✅ Добавлено моделей: ${added}`);
-    return showModelsMenu(ctx);
   }
 
   if (step === 'researchChannelAdd') {

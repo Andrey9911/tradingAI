@@ -1,30 +1,30 @@
 import { z } from 'zod';
 import { reviewPositionWithFreeModels } from './openPositionVerdictAI.mjs';
 
-/**
- * Бесплатные модели OpenRouter (порядок = приоритет).
- * Переопределение: OPENROUTER_FREE_MODELS="model/a:free,model/b:free"
- */
-export let OPENROUTER_FREE_MODELS = [
-  'google/gemma-4-26b-a4b-it:free',
-  'recursive/flint-v1.1:free',
-  'openrouter/free'
-];
+import { readVisionModels } from './extensionModels.mjs';
+
+const FREE_ROUTER = 'openrouter/free';
+// Live compatibility export. Requests refresh it from the shared JSON before routing.
+export let OPENROUTER_FREE_MODELS = Object.freeze([FREE_ROUTER]);
+let warnedOnRead = false;
+
+export async function getOpenRouterFreeModels() {
+  try {
+    const {activeModels} = await readVisionModels();
+    OPENROUTER_FREE_MODELS = Object.freeze(activeModels.length ? [...activeModels] : [FREE_ROUTER]);
+    warnedOnRead = false;
+  } catch {
+    // A corrupt or temporarily unreadable file must not wipe the last working in-memory route.
+    if (!warnedOnRead) console.warn('[OpenRouter] Список моделей не читается; используется последний корректный маршрут.');
+    warnedOnRead = true;
+  }
+  return [...OPENROUTER_FREE_MODELS];
+}
 
 const ROTATE_STATUSES = new Set([408, 429, 502, 503, 504]);
 
 function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
-}
-
-function parseModelsFromEnv() {
-  const raw = process.env.OPENROUTER_FREE_MODELS;
-  if (!raw?.trim()) return null;
-  const list = raw
-    .split(',')
-    .map(s => s.trim())
-    .filter(Boolean);
-  return list.length ? list : null;
 }
 
 /** Статусы и тела ответа, при которых пробуем следующую модель без показа ошибки пользователю */
@@ -107,13 +107,13 @@ export class AIService {
   constructor() {
     this.apiUrl = 'https://openrouter.ai/api/v1/chat/completions';
     this.apiKey = process.env.OPENROUTER_API_KEY;
-    this.models = parseModelsFromEnv() ?? OPENROUTER_FREE_MODELS;
+    this.models = null; // Optional explicit instance override for offline tests.
     this.generatedPostsCache = {}; // In-Memory Cache для сгенерированных постов
   }
 
   async reviewOpenPosition(payload, {signal} = {}) {
     return reviewPositionWithFreeModels({
-      apiUrl:this.apiUrl, apiKey:this.apiKey, models:this.models, payload, signal,
+      apiUrl:this.apiUrl, apiKey:this.apiKey, models:this.models ?? await getOpenRouterFreeModels(), payload, signal,
     });
   }
 
@@ -126,8 +126,9 @@ export class AIService {
     const { messages, max_tokens = 512, temperature = 0.7 } = opts;
     let lastErr = null;
 
-    for (let i = 0; i < this.models.length; i++) {
-      const model = this.models[i];
+    const models = this.models ?? await getOpenRouterFreeModels();
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i];
       try {
         const response = await fetch(this.apiUrl, {
           method: 'POST',
