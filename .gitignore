@@ -7,3 +7,5 @@
 /storage/signals/
 /data/watched-telegram-channels.json
 /data/signal-offline-store.json*
+/data/extension-openrouter-models.json
+/data/extension-openrouter-models.json

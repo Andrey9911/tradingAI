@@ -13,6 +13,7 @@ async function loadArchive() { const result=await send({type:'GET_ARCHIVE',query
 function renderSelected(payload) { if(!payload)return; $('selection').classList.remove('hidden'); $('selectedTag').textContent=`<${payload.tag}>`; $('selectedSelector').textContent=payload.selector; $('selectedData').textContent=payload.text||payload.html; }
 document.querySelectorAll('.tab').forEach((tab)=>tab.addEventListener('click',()=>showTab(tab.dataset.tab)));
 $('settingsButton').addEventListener('click',()=>showTab('settings'));
+$('openModels').addEventListener('click',async()=>{const result=await send({type:'OPEN_MODELS_PAGE'});if(!result.ok)setStatus('settingsStatus',result.error,true);});
 $('autoAnalyze').addEventListener('click',async()=>{ $('detectText').textContent='Сканирую страницу…'; $('detectedActions').classList.add('hidden'); const result=await send({type:'DETECT_CURRENT_TOKEN'}); if(!result.ok){$('detectText').textContent=result.error;return;} showDetection(result.token); });
 $('confirmDetected').addEventListener('click',()=>{ const button=$('confirmDetected'); $('ticker').value=button.dataset.value; $('coinType').value=button.dataset.type; $('screenshotPrompt').classList.remove('hidden'); $('detectText').textContent=`Токен подтверждён: ${button.dataset.value}`; $('detectedActions').classList.add('hidden'); });
 $('dismissDetected').addEventListener('click',()=>{ $('detectedActions').classList.add('hidden'); $('detectText').textContent='Автоопределение отменено.'; });
