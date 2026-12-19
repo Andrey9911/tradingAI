@@ -53,6 +53,7 @@ export function makePositionAlertWorker({list,sync,quote,context,notify,explain,
   now=Date.now, pause=delay, onError=console.error, active=()=>true,
   reportVerdict, isPositionOpen=()=>true, verdictTimeoutMs=25000}) {
   const seen=new Map();
+  const entryVerdicts=new Set();
   const markets=new Map();
   const retryAfter=new Map();
   let lastSyncHour=null;
@@ -65,6 +66,10 @@ export function makePositionAlertWorker({list,sync,quote,context,notify,explain,
 
   function enqueueVerdict(job) {
     if (!explain || !current(job)) return;
+    if (job.kind==='ENTRY_WARNING') {
+      if (entryVerdicts.has(job.position.id)) return;
+      entryVerdicts.add(job.position.id);
+    }
     const index=verdicts.findIndex(x=>x.position.id===job.position.id);
     if (index!==-1) verdicts.splice(index,1);
     if (job.kind==='ENTRY_WARNING') {
@@ -132,7 +137,10 @@ export function makePositionAlertWorker({list,sync,quote,context,notify,explain,
       }
       const ids=new Set(positions.map(p=>p.id));
       for (const p of positions) if (!seen.has(p.id)) seen.set(p.id,p.alert_kind??null);
-      for (const id of seen.keys()) if (!ids.has(id)) seen.delete(id);
+      for (const id of seen.keys()) if (!ids.has(id)) {
+        seen.delete(id);
+        entryVerdicts.delete(id);
+      }
       for (const symbol of markets.keys()) if (!groups.has(symbol)) { markets.delete(symbol); retryAfter.delete(symbol); }
       for (const [symbol,group] of groups) {
         if (!active()) return;
@@ -148,11 +156,16 @@ export function makePositionAlertWorker({list,sync,quote,context,notify,explain,
               if (seen.get(position.id) && (seen.get(position.id)!=='ENTRY_WARNING' || adversePct<4)) {
                 await setAlert(position.id,null);
                 seen.set(position.id,null);
+                entryVerdicts.delete(position.id);
               }
               return;
             }
             if (seen.get(position.id)===kind ||
-                (seen.get(position.id)==='ENTRY_WARNING' && adversePct>=4)) return;
+                (seen.get(position.id)==='ENTRY_WARNING' && adversePct>=4)) {
+              // A persisted price warning may predate the AI option. Do not resend the warning.
+              if (kind==='ENTRY_WARNING') enqueueVerdict({position,kind,symbol,q,market:m,adversePct});
+              return;
+            }
             const tag=kind==='WATCH' ? 'Наблюдение' : 'Предупреждение';
             const text=[`${tag}: ${symbol} ${position.side}`,
               `Вход ${position.entry_price} · mark ${q.mark} · против входа ${percent(Math.max(0,adversePct))}`,

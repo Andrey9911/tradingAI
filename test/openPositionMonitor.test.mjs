@@ -275,3 +275,46 @@ test('ENTRY_WARNING validates the distinct structured verdict, rejecting fabrica
   choice={finish_reason:'stop',message:{content:'not json'}};
   assert.equal(await ai.reviewOpenPosition({kind:'ENTRY_WARNING',market}),null);
 });
+
+test('a saved active ENTRY_WARNING gets a verdict on startup without a repeat alert or duplicate work',async()=>{
+  const purposes=[];
+  const worker=makePositionAlertWorker({
+    list:async()=>[{...position,alert_kind:'ENTRY_WARNING'}],sync:async()=>{},
+    quote:async()=>({mark:106,at:stamp}),context:async()=>null,now:()=>stamp,pause:async()=>{},
+    notify:async()=>assert.fail('saved price alert must not be repeated'),
+    reportVerdict:async({run})=>{purposes.push(await run());},
+    explain:async({kind})=>kind,
+  });
+  await worker.run();await worker.drainVerdicts();
+  await worker.run();await worker.drainVerdicts();
+  assert.deepEqual(purposes,['ENTRY_WARNING']);
+});
+
+test('a saved alert does not produce catch-up advice when price is below the trigger',async()=>{
+  const worker=makePositionAlertWorker({
+    list:async()=>[{...position,alert_kind:'ENTRY_WARNING'}],sync:async()=>{},
+    quote:async()=>({mark:104.5,at:stamp}),context:async()=>null,now:()=>stamp,pause:async()=>{},
+    notify:async()=>assert.fail('quiet catch-up'),
+    reportVerdict:async()=>assert.fail('alert no longer meets threshold'),
+    explain:async()=>assert.fail('no verdict needed'),
+  });
+  await worker.run();await worker.drainVerdicts();
+});
+
+test('startup preview sends all saved positions and differentiates empty from database failure',async()=>{
+  const {sendOpenPositionSummary,formatOpenPositionSummary}=await import('../src/services/openPositionSummary.mjs');
+  const entries=[position,{...position,side:'LONG',stop_loss_known:false,take_profit_known:true,take_profit:null}];
+  const messages=[];
+  const send=async text=>{messages.push(text);};
+  assert.equal(await sendOpenPositionSummary({list:async()=>entries,send}),true);
+  assert.match(messages[0],/Открытые позиции Bybit: 2/);
+  assert.match(messages[0],/BTCUSDT LONG.*SL: не проверен.*TP: не задан/);
+  assert.match(messages[0],/BTCUSDT SHORT.*вход 100.*SL: не задан.*TP: 92/);
+  assert.equal(await sendOpenPositionSummary({list:async()=>[],send}),true);
+  assert.match(messages[1],/позиций нет/);
+  assert.equal(await sendOpenPositionSummary({list:async()=>{throw new Error('database down');},send}),false);
+  assert.match(messages[2],/Не удалось прочитать/);
+  const lots=formatOpenPositionSummary(Array.from({length:200},()=>position));
+  assert.ok(lots.every(x=>x.length<=3500));
+  assert.equal(lots.join('\n').match(/BTCUSDT SHORT/g).length,200);
+});

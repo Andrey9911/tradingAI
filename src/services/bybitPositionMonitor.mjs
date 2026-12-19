@@ -1,3 +1,4 @@
+import { sendOpenPositionSummary } from './openPositionSummary.mjs';
 import { makeTelegramPositionVerdict } from './telegramPositionVerdict.mjs';
 import { createOpenPositionStore } from '../db/supabaseClient.mjs';
 import { BybitService } from './bybitService.mjs';
@@ -57,6 +58,19 @@ export function isBybitPositionMonitorRunning() {
   return Boolean(activeMonitor?.watcher?.running);
 }
 
+export async function showBybitOpenPositions(ctx) {
+  const monitor=activeMonitor;
+  if (!monitor?.watcher?.running || ctx.chat?.type!=='private' ||
+      String(ctx.chat.id)!==String(ctx.from?.id) || String(ctx.chat.id)!==String(monitor.chatId)) return false;
+  if (!monitor.listPositions) {
+    await ctx.reply('Список из Supabase недоступен: запись позиций выключена (POSITION_MONITOR_ENABLED).');
+    return false;
+  }
+  return sendOpenPositionSummary({
+    list:monitor.listPositions, send:text=>ctx.reply(text), onError:monitor.onError,
+  });
+}
+
 export async function startBybitPositionMonitor(ctx) {
   if (isBybitPositionMonitorRunning()) return false;
 
@@ -72,6 +86,8 @@ export async function startBybitPositionMonitor(ctx) {
   const loadBehavior = () => store ? store.loadBehavior(owner) : Promise.resolve(null);
   const optionalAI = process.env.POSITION_MONITOR_AI_ENABLED === 'true';
   const onError = error=>console.error('[BybitPositionMonitor]',error.message);
+  monitor.onError=onError;
+  monitor.listPositions=store ? ()=>store.list(owner,account) : null;
   const watcher = new BybitPositionWatcher({
     onSnapshot: store ? rows=>store.reconcile(owner,account,rows) : undefined,
     onPersist: store ? async (event,current,previous) => {
@@ -81,6 +97,13 @@ export async function startBybitPositionMonitor(ctx) {
     onConnected: async seededCount => {
       await ctx.api.sendMessage(ctx.chat.id, `Соединение с Bybit включено. Открытых позиций в кэше: ${seededCount}. ` +
         (store ? "Снимок записан в Supabase." : "Запись в Supabase выключена (POSITION_MONITOR_ENABLED)."));
+      // A reconnect still confirms sync, but does not repeat the full list.
+      if (store && !monitor.initialSummary && activeMonitor===monitor) {
+        monitor.initialSummary=true;
+        void sendOpenPositionSummary({list:monitor.listPositions,send:notify,onError})
+          .then(sent=>{ if (!sent) monitor.initialSummary=false; })
+          .catch(error=>{ monitor.initialSummary=false; onError(error); });
+      }
     },
     onOpen: async position => {
       const ticker = String(position.symbol || '').replace(/USDT$/i, '');

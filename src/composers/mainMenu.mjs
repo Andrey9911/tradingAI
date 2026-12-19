@@ -12,6 +12,7 @@ import { macroSessionManager } from '../services/macroSessionManager.mjs';
 import {
   isBybitPositionMonitorRunning,
   startBybitPositionMonitor,
+  showBybitOpenPositions,
   stopBybitPositionMonitor,
 } from '../services/bybitPositionMonitor.mjs';
 
@@ -115,6 +116,9 @@ export async function showMacroJournal(ctx, { force = false } = {}) {
 // Команда /start
 mainMenuComposer.command('start', async (ctx) => {
   await sendMainMenu(ctx);
+  if (isBybitPositionMonitorRunning() && ctx.chat?.type==='private') {
+    await showBybitOpenPositions(ctx);
+  }
   const status = isBybitPositionMonitorRunning() ? 'уже включено' : 'выключено';
   const keyboard = new InlineKeyboard()
     .text('Да', 'bybit_watcher_enable')
