@@ -60,3 +60,35 @@ test('bot follows the shared extension file, order, Telegram edits and read fail
   assert.deepEqual(JSON.parse(await readFile(file,'utf8')).activeModels,[]);
   assert.deepEqual(await aiModule.getOpenRouterFreeModels(),['openrouter/free']);
 });
+
+test('chat allows a slow response body without extending the position verdict budget',async t=>{
+  const {AIService}=await import('../src/services/aiService.mjs');
+  const ai=new AIService();
+  ai.apiKey='offline-mock';
+  ai.models=['test/slow:free','test/reserve:free'];
+  const timers=[];
+  let position=false;
+  t.mock.method(AbortSignal,'timeout',ms=>{
+    const timeout=new AbortController();
+    timers.push(ms);
+    // Simulate the old 12s budget expiring while the body is still coming in.
+    if (ms===12000) setImmediate(()=>timeout.abort());
+    return timeout.signal;
+  });
+  const attempts=[];
+  t.mock.method(globalThis,'fetch',async (_url,options)=>{
+    attempts.push(JSON.parse(options.body).model);
+    return {ok:true,status:200,json:async()=>{
+      await new Promise(resolve=>setImmediate(()=>setImmediate(resolve)));
+      return {choices:[{message:{content:position?'{"kind":"WATCH","note":"Готово."}':'OK'}}]};
+    }};
+  });
+  const response=await ai.chatWithModelFallback({messages:[{role:'user',content:'Reply with OK.'}]});
+  assert.equal(response.choices[0].message.content,'OK');
+  assert.deepEqual(timers,[190000,90000]);
+  assert.deepEqual(attempts,['test/slow:free']);
+  timers.length=0;
+  position=true;
+  await ai.reviewOpenPosition({kind:'WATCH'});
+  assert.deepEqual(timers,[19000,6200]);
+});
