@@ -1,15 +1,13 @@
 import { z } from 'zod';
+import { reviewPositionWithFreeModels } from './openPositionVerdictAI.mjs';
 
 /**
  * Бесплатные модели OpenRouter (порядок = приоритет).
  * Переопределение: OPENROUTER_FREE_MODELS="model/a:free,model/b:free"
  */
 export let OPENROUTER_FREE_MODELS = [
-  'meta/muse-ember-1.1:free',
   'google/gemma-4-26b-a4b-it:free',
-  'scaledown/toolcall:free',
   'recursive/flint-v1.1:free',
-  'baidu/ernie-5.5-flash-preview:free',
   'openrouter/free'
 ];
 
@@ -105,12 +103,6 @@ function createFallbackAnalysis(riskLevel, reason) {
   };
 }
 
-const openPositionReviewSchema = z.strictObject({
-  kind: z.enum(['ENTRY_WARNING','EARLY_WARNING','WATCH']),
-  assessment: z.enum(['RISK_PERSISTS','RISK_EASING','INSUFFICIENT_DATA']).optional(),
-  note: z.string().trim().min(1).max(280),
-});
-
 export class AIService {
   constructor() {
     this.apiUrl = 'https://openrouter.ai/api/v1/chat/completions';
@@ -120,36 +112,9 @@ export class AIService {
   }
 
   async reviewOpenPosition(payload, {signal} = {}) {
-    const model=this.models.find(name=>name.endsWith(':free') || name==='openrouter/free');
-    if (!model || !this.apiKey) return null;
-    const instruction = 'Опиши по-русски, что отслеживать по уже открытой позиции. ' +
-      'Не меняй kind, не выдумывай числа и не давай команд покупать, продавать или менять стоп. ' +
-      'Психологические паттерны — исторические гипотезы, не рыночный сигнал. ' +
-      (payload.kind === 'ENTRY_WARNING'
-        ? 'Не отменяй алерт по цене. Скажи, что подтверждено ценой, объёмом и OI, а чего не хватает. ' +
-          'Если часовых данных не хватает, assessment должен быть INSUFFICIENT_DATA. ' +
-          'Ответ: JSON {"kind":"ENTRY_WARNING","assessment":"RISK_PERSISTS|RISK_EASING|INSUFFICIENT_DATA","note":"до 280 символов"}.'
-        : 'Ответ: JSON {"kind":"EARLY_WARNING или WATCH","note":"до 280 символов"}.');
-    try {
-      const response=await fetch(this.apiUrl,{
-        method:'POST', signal:signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000),
-        headers:{'Content-Type':'application/json',Authorization:`Bearer ${this.apiKey}`},
-        body:JSON.stringify({model,max_tokens:160,temperature:0.1,
-          messages:[{role:'system',content:instruction},{role:'user',content:JSON.stringify(payload)}]}),
-      });
-      if (!response.ok) return null;
-      const choice=(await response.json())?.choices?.[0];
-      if (!choice || choice.finish_reason==='length') return null;
-      const result=openPositionReviewSchema.safeParse(JSON.parse(choice.message?.content));
-      if (!result.success || result.data.kind!==payload.kind) return null;
-      if (payload.kind !== 'ENTRY_WARNING') return result.data.note;
-      if (!result.data.assessment) return null;
-      const complete = ['price1h','oi1h','relativeVolume'].every(key => Number.isFinite(payload.market?.[key]));
-      if (!complete && result.data.assessment !== 'INSUFFICIENT_DATA') return null;
-      const verdict = { RISK_PERSISTS:'Давление сохраняется', RISK_EASING:'Давление ослабевает',
-        INSUFFICIENT_DATA:'Недостаточно данных для оценки импульса' }[result.data.assessment];
-      return `Вердикт по позиции: ${verdict}. ${result.data.note}`;
-    } catch { return null; }
+    return reviewPositionWithFreeModels({
+      apiUrl:this.apiUrl, apiKey:this.apiKey, models:this.models, payload, signal,
+    });
   }
 
   /**

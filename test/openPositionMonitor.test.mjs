@@ -113,16 +113,15 @@ test('history DTO excludes individual trades and AI rejects mismatched conclusio
   t.mock.method(globalThis,'fetch',async (_url,req)=>{
     calls++;
     const body=JSON.parse(req.body);
-    assert.equal(body.model,'known:free');
+    assert.equal(body.model,calls===1?'demo/known:free':'openrouter/free');
     assert.match(body.messages[1].content,/behaviorPatterns/);
     const response={kind:calls===1?'EARLY_WARNING':'WATCH',note:'Тест'};
     return {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify(response)}}]})};
   });
-  const ai=new AIService();ai.apiKey='fake';ai.models=['known:free'];
-  assert.equal(await ai.reviewOpenPosition({kind:'WATCH',behaviorPatterns:patterns}),null);
+  const ai=new AIService();ai.apiKey='fake';ai.models=['demo/known:free'];
   assert.equal(await ai.reviewOpenPosition({kind:'WATCH',behaviorPatterns:patterns}),'Тест');
   ai.models=['paid/model'];
-  assert.equal(await ai.reviewOpenPosition({kind:'WATCH',behaviorPatterns:patterns}),null);
+  await assert.rejects(ai.reviewOpenPosition({kind:'WATCH',behaviorPatterns:patterns}),/бесплатная текстовая модель/);
   assert.equal(calls,2);
 });
 
@@ -263,17 +262,17 @@ test('stop cancels an active verdict and drops the queue',async()=>{
 });
 
 test('ENTRY_WARNING validates the distinct structured verdict, rejecting fabricated confidence or truncated JSON',async t=>{
-  const ai=new AIService();ai.apiKey='fake';ai.models=['demo:free'];
+  const ai=new AIService();ai.apiKey='fake';ai.models=['demo/entry:free'];
   let choice={finish_reason:'stop',message:{content:JSON.stringify({
     kind:'ENTRY_WARNING',assessment:'RISK_PERSISTS',note:'Давление подтверждено.'})}};
   t.mock.method(globalThis,'fetch',async ()=>({ok:true,json:async()=>({choices:[choice]})}));
   const market={oi1h:3,price1h:2,relativeVolume:2};
   assert.match(await ai.reviewOpenPosition({kind:'ENTRY_WARNING',market}),/Давление сохраняется/);
-  assert.equal(await ai.reviewOpenPosition({kind:'ENTRY_WARNING',market:{...market,oi1h:null}}),null);
+  await assert.rejects(ai.reviewOpenPosition({kind:'ENTRY_WARNING',market:{...market,oi1h:null}}),/неполных метриках/);
   choice={...choice,finish_reason:'length'};
-  assert.equal(await ai.reviewOpenPosition({kind:'ENTRY_WARNING',market}),null);
+  await assert.rejects(ai.reviewOpenPosition({kind:'ENTRY_WARNING',market}),/ответ модели обрезан/);
   choice={finish_reason:'stop',message:{content:'not json'}};
-  assert.equal(await ai.reviewOpenPosition({kind:'ENTRY_WARNING',market}),null);
+  await assert.rejects(ai.reviewOpenPosition({kind:'ENTRY_WARNING',market}),/проверку формата/);
 });
 
 test('a saved active ENTRY_WARNING gets a verdict on startup without a repeat alert or duplicate work',async()=>{
@@ -317,4 +316,18 @@ test('startup preview sends all saved positions and differentiates empty from da
   const lots=formatOpenPositionSummary(Array.from({length:200},()=>position));
   assert.ok(lots.every(x=>x.length<=3500));
   assert.equal(lots.join('\n').match(/BTCUSDT SHORT/g).length,200);
+});
+
+test('Telegram verdict receives the specific OpenRouter failure instead of generic wording',async()=>{
+  const {PositionVerdictError}=await import('../src/services/openPositionVerdictAI.mjs');
+  let result;
+  const worker=makePositionAlertWorker({
+    list:async()=>[position],sync:async()=>{},quote:async()=>({mark:106,at:stamp}),context:async()=>null,
+    now:()=>stamp,pause:async()=>{},notify:async()=>{},
+    reportVerdict:async({run})=>{result=await run();},
+    explain:async()=>{throw new PositionVerdictError(['QUOTA']);},
+  });
+  await worker.run();await worker.drainVerdicts();
+  assert.match(result,/квоты OpenRouter \(429\)/);
+  assert.match(result,/Предупреждение остаётся в силе/);
 });

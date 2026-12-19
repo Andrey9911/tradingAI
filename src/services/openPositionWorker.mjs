@@ -1,3 +1,4 @@
+import { PositionVerdictError } from './openPositionVerdictAI.mjs';
 import { evaluateOpenPosition, positive, positionMarketContext } from './openPositionRules.mjs';
 
 const HOUR = 3_600_000;
@@ -105,8 +106,9 @@ export function makePositionAlertWorker({list,sync,quote,context,notify,explain,
               behaviorPatterns:patterns}, {signal:local.signal}),local.signal);
             if (!current(next)) return 'Анализ отменён: состояние позиции изменилось.';
             return summary || 'Вердикт недоступен: модель не вернула надёжный ответ. Предупреждение остаётся в силе.';
-          } catch {
+          } catch (error) {
             if (!current(next)) return 'Анализ отменён: состояние позиции изменилось.';
+            if (error instanceof PositionVerdictError) return error.message;
             return 'Вердикт недоступен: не удалось завершить анализ вовремя. Предупреждение остаётся в силе.';
           } finally { clearTimeout(timer); }
         };
