@@ -1,7 +1,7 @@
 import { Composer, InlineKeyboard } from 'grammy';
 import { getTokenDiscoveryFilters } from '../services/tokenDiscoveryService.mjs';
 import { saveUserSettingsFromSession } from '../db/userSettingsService.mjs';
-import { readVisionModels, changeVisionModels } from '../services/extensionModels.mjs';
+import { readVisionModels, changeVisionModels } from '../services/modelRouting/modelStore.mjs';
 import { RESEARCH_TELEGRAM_CHANNELS, setResearchTelegramChannels } from '../services/telegramScraperService.mjs';
 import {
   addWatchedChannel,

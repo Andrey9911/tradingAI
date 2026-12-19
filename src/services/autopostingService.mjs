@@ -1,3 +1,4 @@
+import { logModelAnalysisFailure } from './modelRouting/logger.mjs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
@@ -247,7 +248,7 @@ export class AutopostingService {
       });
       return draft;
     } catch (err) {
-      console.error('AI draft generation failed, using fallback:', err.message);
+      logModelAnalysisFailure('autoposting');
       return fallback;
     }
   }

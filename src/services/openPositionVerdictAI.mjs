@@ -1,43 +1,16 @@
 import { z } from 'zod';
+import { describeModelFailures, FREE_ROUTER, isFreeModel, ModelRoutingError, routeOpenRouter } from './modelRouting/transport.mjs';
 
 const schema=z.strictObject({
   kind:z.enum(['ENTRY_WARNING','EARLY_WARNING','WATCH']),
   assessment:z.enum(['RISK_PERSISTS','RISK_EASING','INSUFFICIENT_DATA']).optional(),
   note:z.string().trim().min(1).max(280),
 });
-const labels={
-  KEY:'OpenRouter не принял ключ (401/403)', NO_KEY:'OPENROUTER_API_KEY не задан',
-  NO_MODEL:'не настроена бесплатная текстовая модель', MODEL:'модель недоступна или не подходит для текстового ответа',
-  QUOTA:'ограничение бесплатной квоты OpenRouter (429)', PROVIDER:'провайдер модели перегружен (429)',
-  BUDGET:'OpenRouter отклонил запрос из-за лимита ключа или бюджета (402)',
-  TIMEOUT:'таймаут OpenRouter', NETWORK:'не удалось соединиться с OpenRouter',
-  UPSTREAM:'ошибка сервера OpenRouter', HTTP:'OpenRouter отклонил запрос',
-  FORMAT:'ответ не прошёл проверку формата', TRUNCATED:'ответ модели обрезан',
-  MARKET:'при неполных метриках модель сделала неподтверждённый вывод',
-};
 export class PositionVerdictError extends Error {
   constructor(codes) {
-    const reasons=[...new Set(codes)].slice(-3).map(code=>labels[code]);
-    super('Вердикт недоступен: '+reasons.join('; ')+'. Предупреждение остаётся в силе.');
+    const reason=codes.length===1 && codes[0]==='NO_MODEL' ? 'не настроена бесплатная текстовая модель' : describeModelFailures(codes);
+    super('Вердикт недоступен: '+reason+'. Предупреждение остаётся в силе.');
   }
-}
-const freeTextModel = id => typeof id==='string' &&
-  /^[a-z0-9_~.-]+\/[a-z0-9._:-]+$/i.test(id) &&
-  (id.endsWith(':free') || id==='openrouter/free') && id!=='scaledown/toolcall:free';
-
-function failure(status, body, headers) {
-  if (status===401 || status===403) return ['KEY',false];
-  if (status===402) return ['BUDGET',false];
-  if (status===429) {
-    const source=body?.error?.metadata?.limit_source;
-    const upstream=source==='upstream_provider_shared_pool' || source?.startsWith?.('upstream_provider_') ||
-      (!source && !headers?.get?.('x-ratelimit-reset') && /upstream/i.test(body?.error?.message ?? ''));
-    return upstream ? ['PROVIDER',true] : ['QUOTA',false];
-  }
-  if (status===404 || (status===400 && /model|endpoint|provider/i.test(body?.error?.message ?? ''))) return ['MODEL',true];
-  if (status===408) return ['TIMEOUT',true];
-  if (status>=500) return ['UPSTREAM',true];
-  return ['HTTP',false];
 }
 
 function decode(choice, kind, complete) {
@@ -58,12 +31,12 @@ function decode(choice, kind, complete) {
 }
 
 export async function reviewPositionWithFreeModels({apiUrl,apiKey,models,payload,signal,
-  log=entry=>console.warn('[OpenRouter position verdict]',entry)}) {
+  log}) {
   if (!apiKey?.trim()) throw new PositionVerdictError(['NO_KEY']);
-  const configured=[...new Set(models.filter(freeTextModel))];
+  const configured=[...new Set(models.filter(isFreeModel))];
   if (!configured.length) throw new PositionVerdictError(['NO_MODEL']);
   // Preserve the saved order. Use the free router if there's a remaining attempt.
-  const candidates=[...new Set([...configured,'openrouter/free'])].slice(0,3);
+  const candidates=[...new Set([...configured,FREE_ROUTER])].slice(0,3);
   const hourly=b=>Number.isFinite(payload.market?.[b]);
   const missing=['price1h','oi1h','relativeVolume'].filter(key=>!hourly(key));
   const complete=!missing.length;
@@ -77,39 +50,19 @@ export async function reviewPositionWithFreeModels({apiUrl,apiKey,models,payload
   const messages=[{role:'system',content:instruction},{
     role:'user',content:JSON.stringify({...payload,missingHourlyMetrics:missing}),
   }];
-  const failed=[];
-  const total=AbortSignal.timeout(19000);
-  for (const model of candidates) {
-    if (signal?.aborted || total.aborted) break;
-    const attempt=AbortSignal.timeout(6200);
-    const requestSignal=AbortSignal.any([total,attempt,...(signal?[signal]:[])]);
-    let code,again=true,status;
-    try {
-      const response=await fetch(apiUrl,{
-        method:'POST',signal:requestSignal,
-        headers:{'Content-Type':'application/json',Authorization:`Bearer ${apiKey}`},
-        body:JSON.stringify({model,max_tokens:384,temperature:0.1, messages,
-          provider:{max_price:{prompt:0,completion:0}}}),
-      });
-      status=response.status;
-      let body;
-      try { body=await response.json(); }
-      catch (error) { if (requestSignal.aborted) throw error; }
-      const embedded=Number(body?.error?.code);
-      if (!response.ok || body?.error) {
-        [code,again]=failure(!response.ok ? status : (embedded || 502),body,response.headers);
-      } else {
-        const result=decode(body?.choices?.[0],payload.kind,complete);
-        if (result.text) return result.text;
-        code=result.code;
-      }
-    } catch {
-      if (signal?.aborted) break;
-      code=attempt.aborted || total.aborted ? 'TIMEOUT' : 'NETWORK';
-    }
-    failed.push(code);
-    log({model,code,...(status!=null?{http:status}:{})});
-    if (!again) break;
+  try {
+    const {value}=await routeOpenRouter({
+      route:'position',apiUrl,apiKey,models:candidates,signal,
+      deadlineMs:19000,attemptMs:6200,maxAttempts:3,onAttempt:log,
+      request:{messages,max_tokens:384,temperature:0.1},
+      validate:body=>{
+        const parsed=decode(body?.choices?.[0],payload.kind,complete);
+        return parsed.text ? {value:parsed.text} : {code:parsed.code};
+      },
+    });
+    return value;
+  } catch (error) {
+    if (error instanceof ModelRoutingError) throw new PositionVerdictError(error.codes);
+    throw error;
   }
-  throw new PositionVerdictError(failed.length ? failed : ['TIMEOUT']);
 }

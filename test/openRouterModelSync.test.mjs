@@ -17,7 +17,7 @@ test('bot follows the shared extension file, order, Telegram edits and read fail
     await rm(dir,{recursive:true,force:true});
   });
   const aiModule=await import('../src/services/aiService.mjs');
-  const disk=await import('../src/services/extensionModels.mjs');
+  const disk=await import('../src/services/modelRouting/modelStore.mjs');
   const instance=new aiModule.AIService();
   instance.apiKey='mock';
   const file=join(dir,'data','extension-openrouter-models.json');

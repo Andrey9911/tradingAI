@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { searchVisionModels, selectVisionModels } from '../src/services/extensionModels.mjs';
+import { searchVisionModels, selectVisionModels } from '../src/services/modelRouting/catalog.mjs';
 
 function visionModel(id, overrides = {}) {
   return {

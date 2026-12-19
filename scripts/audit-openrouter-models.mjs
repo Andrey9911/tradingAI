@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { selectVisionModels } from '../src/services/extensionModels.mjs';
+import { fetchOpenRouterCatalog, selectVisionModels } from '../src/services/modelRouting/catalog.mjs';
 
 const file=resolve(process.argv[2] ?? 'data/extension-openrouter-models.json');
 let snapshot;
@@ -11,9 +11,7 @@ catch (error) {
 if (snapshot && (!Array.isArray(snapshot.activeModels) || !snapshot.activeModels.every(id=>typeof id==='string')))
   throw new Error('В JSON нет корректного массива activeModels.');
 
-const response=await fetch('https://openrouter.ai/api/v1/models',{signal:AbortSignal.timeout(12000)});
-if (!response.ok) throw new Error('Каталог OpenRouter: HTTP '+response.status);
-const {data}=await response.json();
+const data=await fetchOpenRouterCatalog();
 const compatible=selectVisionModels(data,Number.MAX_SAFE_INTEGER);
 const existing=new Set(data.map(model=>model.id));
 const eligible=new Set(compatible.map(model=>model.id));

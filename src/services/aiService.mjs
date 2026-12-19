@@ -1,62 +1,10 @@
 import { z } from 'zod';
 import { reviewPositionWithFreeModels } from './openPositionVerdictAI.mjs';
+import { getOpenRouterFreeModels } from './modelRouting/modelStore.mjs';
+import { OPENROUTER_CHAT_URL, routeOpenRouter } from './modelRouting/transport.mjs';
+import { logModelAnalysisFailure } from './modelRouting/logger.mjs';
 
-import { readVisionModels } from './extensionModels.mjs';
-
-const FREE_ROUTER = 'openrouter/free';
-// Live compatibility export. Requests refresh it from the shared JSON before routing.
-export let OPENROUTER_FREE_MODELS = Object.freeze([FREE_ROUTER]);
-let warnedOnRead = false;
-
-export async function getOpenRouterFreeModels() {
-  try {
-    const {activeModels} = await readVisionModels();
-    OPENROUTER_FREE_MODELS = Object.freeze(activeModels.length ? [...activeModels] : [FREE_ROUTER]);
-    warnedOnRead = false;
-  } catch {
-    // A corrupt or temporarily unreadable file must not wipe the last working in-memory route.
-    if (!warnedOnRead) console.warn('[OpenRouter] Список моделей не читается; используется последний корректный маршрут.');
-    warnedOnRead = true;
-  }
-  return [...OPENROUTER_FREE_MODELS];
-}
-
-const ROTATE_STATUSES = new Set([408, 429, 502, 503, 504]);
-
-function sleep(ms) {
-  return new Promise(r => setTimeout(r, ms));
-}
-
-/** Статусы и тела ответа, при которых пробуем следующую модель без показа ошибки пользователю */
-function shouldTryNextModel(httpStatus, body) {
-  if (ROTATE_STATUSES.has(httpStatus)) return true;
-  if (httpStatus === 400 && body?.error?.message) {
-    const m = String(body.error.message).toLowerCase();
-    if (
-      m.includes('rate') ||
-      m.includes('limit') ||
-      m.includes('capacity') ||
-      m.includes('overload') ||
-      m.includes('unavailable') ||
-      m.includes('model')
-    ) {
-      return true;
-    }
-  }
-  if (body?.error && !body?.choices?.length) {
-    const code = body.error.code;
-    if (code === 429 || code === 503) return true;
-    const msg = String(body.error.message || '').toLowerCase();
-    if (
-      msg.includes('rate') ||
-      msg.includes('overloaded') ||
-      msg.includes('capacity')
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
+export { getOpenRouterFreeModels, OPENROUTER_FREE_MODELS } from './modelRouting/modelStore.mjs';
 
 // Схема для ответа AI (можно расширить)
 const aiResponseSchema = z.object({
@@ -105,7 +53,7 @@ function createFallbackAnalysis(riskLevel, reason) {
 
 export class AIService {
   constructor() {
-    this.apiUrl = 'https://openrouter.ai/api/v1/chat/completions';
+    this.apiUrl = OPENROUTER_CHAT_URL;
     this.apiKey = process.env.OPENROUTER_API_KEY;
     this.models = null; // Optional explicit instance override for offline tests.
     this.generatedPostsCache = {}; // In-Memory Cache для сгенерированных постов
@@ -123,83 +71,13 @@ export class AIService {
    * @returns {Promise<{ choices?: unknown[], error?: unknown }>}
    */
   async chatWithModelFallback(opts, onStatusUpdate) {
-    const { messages, max_tokens = 512, temperature = 0.7 } = opts;
-    let lastErr = null;
-
-    const models = this.models ?? await getOpenRouterFreeModels();
-    for (let i = 0; i < models.length; i++) {
-      const model = models[i];
-      try {
-        const response = await fetch(this.apiUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.apiKey}`,
-          },
-          body: JSON.stringify({
-            model,
-            messages,
-            max_tokens,
-            temperature,
-            ...(opts.response_format ? { response_format: opts.response_format } : {})
-          }),
-        });
-
-        const text = await response.text();
-        let data;
-        try {
-          data = text ? JSON.parse(text) : {};
-        } catch {
-          lastErr = new Error(`OpenRouter: невалидный JSON (${model})`);
-          if (shouldTryNextModel(response.status, {})) continue;
-          throw lastErr;
-        }
-
-        if (!response.ok) {
-          if (ROTATE_STATUSES.has(response.status)) {
-            // Если получили 429 или 5xx, уведомляем интерфейс через колбэк
-            if (onStatusUpdate) {
-              await onStatusUpdate(`⚠️ [OpenRouter] ${model} → ${response.status}, следующая модель...`);
-            }
-            continue;
-          }
-          lastErr = new Error(
-            data?.error?.message || `HTTP ${response.status}`,
-          );
-          if (shouldTryNextModel(response.status, data)) {
-            console.warn(
-              `[OpenRouter] ${model} → ${response.status}, следующая модель…`,
-            );
-            if (response.status === 429) await sleep(350 + i * 150);
-            else await sleep(120);
-            continue;
-          }
-          throw lastErr;
-        }
-
-        if (data?.choices?.[0]?.message?.content != null) {
-          return data;
-        }
-
-        if (data.error && shouldTryNextModel(200, data)) {
-          console.warn(
-            `[OpenRouter] ${model} error in body, следующая модель…`,
-            data.error,
-          );
-          lastErr = new Error(data.error.message || 'OpenRouter error');
-          await sleep(200);
-          continue;
-        }
-
-        return data;
-      } catch (err) {
-        if (onStatusUpdate) {
-          await onStatusUpdate(`❌ Ошибка сети на ${model}, пробую другую...`);
-        }
-      }
-    }
-
-    throw lastErr ?? new Error('OpenRouter: все бесплатные модели недоступны');
+    const { messages, max_tokens=512, temperature=0.7, response_format, signal } = opts;
+    const {body}=await routeOpenRouter({
+      route:'chat', apiUrl:this.apiUrl, apiKey:this.apiKey, models:this.models ?? await getOpenRouterFreeModels(),
+      signal, onStatusUpdate,
+      request:{messages,max_tokens,temperature,...(response_format?{response_format}:{})},
+    });
+    return body;
   }
 
   /** Получает совет от ИИ по выставленному лимитному ордеру на основе текущих метрик. */
@@ -222,7 +100,7 @@ export class AIService {
       const validated = aiResponseSchema.parse(data);
       return validated.choices[0].message.content.trim();
     } catch (error) {
-      console.error('AI advice error:', error);
+      logModelAnalysisFailure('order_advice');
       return 'Не удалось получить совет. Проверьте настройки API.';
     }
   }
@@ -269,13 +147,13 @@ ${buyText}
       const content = data?.choices?.[0]?.message?.content;
 
       if (!content) {
-        console.error('OpenRouter вернул пустой ответ или ошибку:', data);
+        logModelAnalysisFailure('portfolio_advice','FORMAT');
         return 'Нейросеть не смогла сформировать совет. Попробуйте позже.';
       }
 
       return content.trim();
     } catch (err) {
-      console.error('Ошибка при запросе к AI:', err.message);
+      logModelAnalysisFailure('portfolio_advice');
       return '⚠️ Нейросеть сейчас недоступна, но математический анализ выполнен.';
     }
   }
@@ -352,7 +230,7 @@ ${newsSummary}
         reason: String(parsed.reason || '').slice(0, 500),
       };
     } catch (err) {
-      console.error('evaluateEntrySignal:', err);
+      logModelAnalysisFailure('entry_signal');
       return { verdict: 'WAIT', reason: 'Ошибка запроса к ИИ.' };
     }
   }
@@ -610,14 +488,14 @@ ${newsBlock}
         dataLimitations: Array.isArray(parsed.dataLimitations) ? parsed.dataLimitations : [],
       });
       if (!normalized.success) {
-        console.warn('evaluateDiscoveredToken: invalid structured response', normalized.error.issues);
+        logModelAnalysisFailure('discovered_token','FORMAT');
         return createFallbackAnalysis(riskLevel, String(parsed.reason || 'Структура ответа ИИ не прошла проверку.').slice(0, 500));
       }
       return {
         ...normalized.data,
       };
     } catch (err) {
-      console.error('evaluateDiscoveredToken:', err);
+      logModelAnalysisFailure('discovered_token');
       return createFallbackAnalysis(riskLevel, 'Ошибка AI-анализа.');
     }
   }
@@ -649,7 +527,7 @@ SL в сигнале: ${ctx.hasSl ? 'да' : 'нет'}
       const text = data?.choices?.[0]?.message?.content?.trim();
       if (text) return text.slice(0, 900);
     } catch (err) {
-      console.error('explainSignalAnalysisNarrative:', err);
+      logModelAnalysisFailure('signal_narrative');
     }
     return 'Краткий вывод сформирован по метрикам; нейросеть не смогла добавить пояснение.';
   }
@@ -686,7 +564,7 @@ ${JSON.stringify({
       const narrative = data?.choices?.[0]?.message?.content?.trim();
       return narrative ? narrative.slice(0, 1800) : 'ИИ не вернул пояснение к рассчитанным данным.';
     } catch (err) {
-      console.error('explainTradeBehaviorPatterns:', err);
+      logModelAnalysisFailure('trade_behavior');
       return 'ИИ-пояснение недоступно; ниже приведены детерминированно рассчитанные результаты.';
     }
   }
@@ -768,7 +646,7 @@ ${pastPosts.map((post, index) => `${index + 1}. ${String(post).slice(0, 700)}`).
       if (!mainVerdict || !descriptionVerdict) return null;
       return { mainVerdict: mainVerdict.slice(0, 300), descriptionVerdict: descriptionVerdict.slice(0, 1400) };
     } catch (err) {
-      console.error('analyzeSignalNews:', err);
+      logModelAnalysisFailure('signal_news');
       return null;
     }
   }

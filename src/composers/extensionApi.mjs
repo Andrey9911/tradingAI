@@ -1,7 +1,10 @@
 import { Router } from 'express';
 import { runUserSignalAnalysis } from './signals.mjs';
 import { supabase } from '../db/supabaseClient.mjs';
-import { readVisionModels, saveVisionModels, searchVisionModels } from '../services/extensionModels.mjs';
+import { readVisionModels, saveVisionModels } from '../services/modelRouting/modelStore.mjs';
+import { searchVisionModels } from '../services/modelRouting/catalog.mjs';
+import { ModelRoutingError, routeOpenRouter } from '../services/modelRouting/transport.mjs';
+import { logModelAnalysisFailure } from '../services/modelRouting/logger.mjs';
 
 function requireExtensionToken(req, res, next) {
   const expected = process.env.EXTENSION_API_TOKEN;
@@ -37,7 +40,7 @@ export function createExtensionApiRouter(bot) {
     const { ticker, description = '', direction = null, typeCoin = 'native', aiVerdict = '', macroData = null } = req.body || {};
     if (!userId || !ticker || !['native', 'token'].includes(typeCoin)) return res.status(400).json({ message: 'Некорректные параметры анализа.' });
     res.status(202).json({ accepted: true, message: 'Анализ запущен в Telegram.' });
-    runUserSignalAnalysis(botContext(bot, userId), ticker, description, direction, typeCoin, { aiVerdict, macroData }).catch((error) => console.error('extension analysis:', error));
+    runUserSignalAnalysis(botContext(bot, userId), ticker, description, direction, typeCoin, { aiVerdict, macroData }).catch(() => logModelAnalysisFailure('extension_analysis'));
   });
   router.post('/api/extension/vision', async (req, res) => {
     const apiKey = process.env.OPENROUTER_API_KEY;
@@ -49,38 +52,17 @@ export function createExtensionApiRouter(bot) {
     try {
       const saved = await readVisionModels();
       const models = saved.activeModels.length ? saved.activeModels : (await searchVisionModels()).models.map((model) => model.id);
-      let lastError = 'Vision API не вернул текстовый вердикт.';
-      const deadline = AbortSignal.timeout(55_000);
-      for (const model of models) {
-        if (deadline.aborted) break;
-        let response;
-        try {
-          response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-            method: 'POST', signal: AbortSignal.any([deadline, AbortSignal.timeout(25000)]),
-            headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              model,
-              messages: [{ role: 'user', content: [
-                { type: 'text', text: `Проанализируй только видимую торговую диаграмму ${ticker ? `для ${ticker}` : ''}. Кратко на русском: тренд, ключевые уровни, паттерны, риск и нейтральный вердикт. Не давай финансовых гарантий.` },
-                { type: 'image_url', image_url: { url: image } },
-              ] }], max_tokens: 700,
-            }),
-          });
-        } catch (error) {
-          lastError = `${model}: ${error.name === 'TimeoutError' ? 'таймаут' : 'сетевая ошибка'}`;
-          continue;
-        }
-        const payload = await response.json().catch(() => ({}));
-        const verdict = payload.choices?.[0]?.message?.content;
-        if (response.ok && !payload.error && typeof verdict === 'string' && verdict.trim()) return res.json({ verdict, model });
-        lastError = `${model}: ${payload.error?.message || `HTTP ${response.status}`}`;
-        if (response.ok) continue;
-        if ([401, 402, 400, 403].includes(response.status) || (response.status === 429 && !/provider|upstream|capacity/i.test(lastError))) break;
-        if (![404, 408, 429, 500, 502, 503, 504].includes(response.status)) break;
-      }
-      res.status(502).json({ message: lastError });
+      const {value:verdict,model}=await routeOpenRouter({
+        route:'vision',apiKey,models,deadlineMs:55000,attemptMs:25000,
+        request:{messages:[{role:'user',content:[
+          {type:'text',text:`Проанализируй только видимую торговую диаграмму ${ticker ? `для ${ticker}` : ''}. Кратко на русском: тренд, ключевые уровни, паттерны, риск и нейтральный вердикт. Не давай финансовых гарантий.`},
+          {type:'image_url',image_url:{url:image}},
+        ]}],max_tokens:700},
+      });
+      return res.json({verdict,model});
     } catch (error) {
-      res.status(502).json({ message: error.message || 'Не удалось запросить Vision AI.' });
+      res.status(502).json({message:error instanceof ModelRoutingError
+        ? `Не удалось запросить Vision AI: ${error.message}.` : 'Не удалось подготовить список моделей для Vision AI.'});
     }
   });
   router.get('/api/extension/signals', async (req, res) => {
