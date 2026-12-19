@@ -75,9 +75,6 @@ export class AIService {
     const {body}=await routeOpenRouter({
       route:'chat', apiUrl:this.apiUrl, apiKey:this.apiKey, models:this.models ?? await getOpenRouterFreeModels(),
       signal, onStatusUpdate,
-      // Chat replies can send HTTP headers long before their full body. Keep
-      // enough time for two slow models, without changing Vision/position limits.
-      attemptMs:90000, deadlineMs:190000,
       request:{messages,max_tokens,temperature,...(response_format?{response_format}:{})},
     });
     return body;

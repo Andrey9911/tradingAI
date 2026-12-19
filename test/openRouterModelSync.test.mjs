@@ -61,7 +61,7 @@ test('bot follows the shared extension file, order, Telegram edits and read fail
   assert.deepEqual(await aiModule.getOpenRouterFreeModels(),['openrouter/free']);
 });
 
-test('chat allows a slow response body without extending the position verdict budget',async t=>{
+test('chat allows a slow response body without extending position or vision budgets',async t=>{
   const {AIService}=await import('../src/services/aiService.mjs');
   const ai=new AIService();
   ai.apiKey='offline-mock';
@@ -91,4 +91,11 @@ test('chat allows a slow response body without extending the position verdict bu
   position=true;
   await ai.reviewOpenPosition({kind:'WATCH'});
   assert.deepEqual(timers,[19000,6200]);
+
+  timers.length=0;
+  position=false;
+  const {routeOpenRouter}=await import('../src/services/modelRouting/transport.mjs');
+  await routeOpenRouter({route:'vision',apiKey:'offline-mock',models:['test/vision:free'],
+    request:{messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/jpeg;base64,AA=='}}]}]}});
+  assert.deepEqual(timers,[55000,25000]);
 });

@@ -3,6 +3,14 @@ import { logModelRouting, safeModelId } from './logger.mjs';
 export const OPENROUTER_CHAT_URL='https://openrouter.ai/api/v1/chat/completions';
 export const FREE_ROUTER='openrouter/free';
 
+// Route-owned timing policy: callers choose the route, not timeout values.
+const ROUTE_TIMEOUTS = new Map([
+  ['chat', { total:190_000, request:90_000 }],
+  ['vision', { total:55_000, request:25_000 }],
+  ['position', { total:19_000, request:6_200 }],
+]);
+const DEFAULT_TIMEOUTS = { total:35_000, request:12_000 };
+
 const reasons={
   KEY:'OpenRouter не принял ключ (401/403)', NO_KEY:'OPENROUTER_API_KEY не задан',
   NO_MODEL:'не настроена совместимая бесплатная модель', MODEL:'модель недоступна или несовместима',
@@ -62,17 +70,18 @@ export function acceptText(body) {
 
 export async function routeOpenRouter({
   route, apiKey, apiUrl=OPENROUTER_CHAT_URL, models, request, validate=acceptText, signal, onStatusUpdate,
-  deadlineMs=35000, attemptMs=12000, maxAttempts=5, onAttempt,
+  maxAttempts=5, onAttempt,
 }) {
   if (!apiKey?.trim()) throw new ModelRoutingError(['NO_KEY']);
   const candidates=[...new Set(models.filter(isFreeModel))].slice(0,maxAttempts);
   if (!candidates.length) throw new ModelRoutingError(['NO_MODEL']);
   const failed=[];
-  const total=AbortSignal.timeout(deadlineMs);
+  const timeouts=ROUTE_TIMEOUTS.get(route) ?? DEFAULT_TIMEOUTS;
+  const total=AbortSignal.timeout(timeouts.total);
 
   for (const [index,model] of candidates.entries()) {
     if (signal?.aborted || total.aborted) break;
-    const attempt=AbortSignal.timeout(attemptMs);
+    const attempt=AbortSignal.timeout(timeouts.request);
     const combined=AbortSignal.any([total,attempt,...(signal?[signal]:[])]);
     const started=Date.now();
     let code,again=true,status;

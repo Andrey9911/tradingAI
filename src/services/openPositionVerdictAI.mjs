@@ -53,7 +53,7 @@ export async function reviewPositionWithFreeModels({apiUrl,apiKey,models,payload
   try {
     const {value}=await routeOpenRouter({
       route:'position',apiUrl,apiKey,models:candidates,signal,
-      deadlineMs:19000,attemptMs:6200,maxAttempts:3,onAttempt:log,
+      maxAttempts:3,onAttempt:log,
       request:{messages,max_tokens:384,temperature:0.1},
       validate:body=>{
         const parsed=decode(body?.choices?.[0],payload.kind,complete);
