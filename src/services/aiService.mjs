@@ -111,7 +111,9 @@ function onchainPromptSummary(walletIntel, trades) {
       samples.push({ ...compact, source: shortText(source, 64), target: shortText(target, 64) });
     }
   };
-  for (const edge of edges) record(edge.evidence, edge.source, edge.target);
+  for (const edge of edges) {
+    if (edge.type !== 'confirmed_swap' || !Array.isArray(trades)) record(edge.evidence, edge.source, edge.target);
+  }
   for (const node of nodes) {
     record(node.activityEvidence, undefined, node.address);
     record(node.swapEvidence, node.address);
@@ -129,6 +131,10 @@ function onchainPromptSummary(walletIntel, trades) {
     riskLevel: walletIntel.riskLevel ?? 'UNKNOWN',
     features,
     holderCoverage: walletIntel.holderCoverage,
+    dexEvidence: walletIntel.dexEvidence ? {
+      sample: 'TOP_RECENT_TRADES', indexedSwaps: walletIntel.dexEvidence.indexedSwaps,
+      smartMoney: 'INSUFFICIENT_DATA', note: 'Transaction sender is not verified wallet owner; no realized performance inferred.',
+    } : undefined,
     holderDistribution: distribution ? {
       topHolderPct: distribution.topHolderPct,
       top5Pct: distribution.top5Pct,

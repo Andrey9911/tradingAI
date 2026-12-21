@@ -1,3 +1,4 @@
+import { makeWalletGraphUrl } from '../services/walletGraphView.mjs';
 import { Composer, InlineKeyboard } from 'grammy';
 import { AIService } from '../services/aiService.mjs';
 import {
@@ -145,7 +146,7 @@ export async function runWeb3Discovery(ctx) {
       await ctx.reply(
         `<b>🧠 Web3 Intelligence</b>\n\nНет токенов после фильтров:\n` +
         `• liquidityUsd &gt; ${filters.liquidityUsd}\n` +
-        `• holders &gt; ${filters.holders}\n` +
+        `• число держателей: ${filters.holders.join('–')}${filters.allowUnknownHolders !== false ? ' или не подтверждено' : ''}\n` +
         `• volume24h &gt; ${filters.volume24h}\n` +
         `• ageMinutes &gt; ${filters.ageMinutes}`,
         { parse_mode: 'HTML' },
@@ -181,7 +182,7 @@ export async function runWeb3Discovery(ctx) {
     if (researchContext.length) {
       text += `<b>Research context:</b> ${researchContext.length} fresh item(s), last ${escapeHtml(researchContext[0].createdAt)}\n\n`;
     }
-    text += `<b>Фильтры</b>: liquidityUsd &gt; ${filters.liquidityUsd}, holders &gt; ${filters.holders}, volume24h &gt; ${filters.volume24h}, ageMinutes &gt; ${filters.ageMinutes}\n\n`;
+    text += `<b>Фильтры</b>: liquidityUsd &gt; ${filters.liquidityUsd}, держатели ${filters.holders.join('–')} (неизвестные ${filters.allowUnknownHolders !== false ? 'помечаются' : 'исключаются'}), volume24h &gt; ${filters.volume24h}, ageMinutes &gt; ${filters.ageMinutes}\n\n`;
 
     let chunks = [];
     let currentChunkText = text;
@@ -195,14 +196,17 @@ export async function runWeb3Discovery(ctx) {
       tokenText += `<b>Verdict:</b> ${verdictTag(token.ai.verdict)} | <b>Risk:</b> ${riskTag(token.ai.riskLevel)}\n`;
       tokenText += `🔗 <code>${escapeHtml(shortAddress(token.address))}</code>\n`;
       tokenText += `💰 <b>MC:</b> ${formatUsd(token.marketCap)} | 💧 <b>Liq:</b> ${formatUsd(token.liquidityUsd)} | 📊 <b>Vol:</b> ${formatUsd(token.volume24h)}\n`;
-      tokenText += `👥 <b>Holders:</b> ${token.holders} | 📈 <b>B/S:</b> ${token.buys24h}/${token.sells24h} | ⏱ <b>Age:</b> ${Math.round(token.ageMinutes)}m\n`;
+      tokenText += `👥 <b>Держатели:</b> ${token.holderCount ?? 'нет данных'}${token.holderFilter === 'UNVERIFIED' ? ' (фильтр не подтверждён)' : ''} | 📈 <b>Сделки 24ч:</b> ${token.tradeCount24h ?? 'нет данных'} (${token.buys24h ?? '—'}/${token.sells24h ?? '—'}) | ⏱ ${Math.round(token.ageMinutes)}m\n`;
       tokenText += formatTechnicalAnalysis(token.technicalAnalysis);
       if (token.topTrades && token.topTrades.length > 0) {
         const tradesStr = token.topTrades.map(t => `${t.kind === 'buy' ? '🟢' : '🔴'} $${t.volumeUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })}`).join(' ');
         tokenText += `🐋 <b>Top trades:</b> ${tradesStr}\n`;
       }
       tokenText += `🧠 <i>${escapeHtml(compactReason(token.ai.reason))}</i>\n`;
-      tokenText += `<blockquote>${formatWalletIntel(token.walletIntel).trim()}</blockquote>\n\n`;
+      tokenText += `<blockquote>${formatWalletIntel(token.walletIntel).trim()}</blockquote>\n`;
+      const sample = token.walletIntel?.dexEvidence;
+      if(sample) tokenText += `Smart Money: не подтверждено. В выборке ${sample.indexedSwaps} привязанных свопов; отправитель не равен владельцу.\n`;
+      tokenText += '\n';
 
       if (currentChunkText.length + tokenText.length > 3900) {
         chunks.push({ text: currentChunkText, keyboard: currentKeyboard });
@@ -212,15 +216,13 @@ export async function runWeb3Discovery(ctx) {
 
       currentChunkText += tokenText;
       
-      const knowledgeGraph = token.walletIntel?.knowledgeGraph || { nodes: [], edges: [] };
-      const payload = Buffer.from(JSON.stringify(knowledgeGraph)).toString('base64');
-      const webAppUrl = `https://bottelegram-poll.amvera.io/index.html?data=${encodeURIComponent(payload)}&symbol=${encodeURIComponent(token.symbol || 'Token')}`;
-
-      currentKeyboard.webApp(`📊 Анализ кошельков ${name}`, webAppUrl);
+      const webAppUrl = ctx.chat?.type === 'private'
+        ? makeWalletGraphUrl(process.env.WEB3_GRAPH_MINIAPP_URL, token) : null;
+      if (webAppUrl) currentKeyboard.webApp(`📊 Анализ кошельков ${token.symbol || 'Token'}`, webAppUrl);
       if (url) {
         currentKeyboard.url(`🔗 Торговать ${name}`, url);
       }
-      currentKeyboard.row();
+      if (webAppUrl || url) currentKeyboard.row();
     });
 
     currentKeyboard.text('🔄 Обновить Web3 top-10', 'web3_refresh');

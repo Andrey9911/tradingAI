@@ -1,3 +1,4 @@
+import { closedDexCandles,completeDexBuckets,MONDAY_UTC } from './dexCandles.mjs';
 import { RSI, EMA } from 'technicalindicators';
 import { detectCandlestickPatterns } from './candlestickPatternService.mjs';
 
@@ -125,9 +126,16 @@ export class GeckoOhlcvService {
    * @param {number} limit 
    * @returns {Promise<Array<[number, number, number, number, number, number]>>} Массив свечей [timestamp, open, high, low, close, volume] (от старых к новым)
    */
-  async fetchOhlcvCandles(network, poolAddress, apiTimeframe, aggregate = 1, limit = 200) {
-    const url = `https://api.geckoterminal.com/api/v2/networks/${network}/pools/${poolAddress}/ohlcv/${apiTimeframe}?aggregate=${aggregate}&limit=${limit}`;
+  async fetchOhlcvCandles(network, poolAddress, apiTimeframe, aggregate = 1, limit = 200, tokenAddress = '') {
+    const query = new URLSearchParams({ aggregate, limit, currency: 'usd', ...(tokenAddress ? { token: tokenAddress } : {}) });
+    const url = `https://api.geckoterminal.com/api/v2/networks/${encodeURIComponent(network)}/pools/${encodeURIComponent(poolAddress)}/ohlcv/${apiTimeframe}?${query}`;
     const data = await fetchJson(url, { timeoutMs: this.timeoutMs });
+    if (tokenAddress) {
+      const key = value => typeof value === 'string' && /^0x[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : value;
+      if (key(data?.meta?.base?.address) !== key(tokenAddress)) {
+        throw new Error('Пул не подтверждён для запрошенного токена');
+      }
+    }
     const rawList = data?.data?.attributes?.ohlcv_list || [];
     
     // GeckoTerminal возвращает свечи в порядке от новых к старым (desc).
@@ -257,66 +265,21 @@ export class GeckoOhlcvService {
 
     const timeframes = {};
 
-    // 1. Таймфрейм 30m (minute/15, aggregate=15, 200 свечей = 100 свечей по 30 мин после парной агрегации)
-    try {
-      const raw30m = await this.fetchOhlcvCandles(network, poolAddress, 'minute', 15, 200);
-      // Агрегируем каждые 2 свечи по 15м в одну 30м свечу
-      const candles30m = [];
-      for (let i = 0; i < raw30m.length; i += 2) {
-        if (i + 1 < raw30m.length) {
-          const c1 = raw30m[i];
-          const c2 = raw30m[i + 1];
-          candles30m.push([
-            c1[0],                          // timestamp
-            c1[1],                          // open
-            Math.max(c1[2], c2[2]),        // high
-            Math.min(c1[3], c2[3]),        // low
-            c2[4],                          // close
-            c1[5] + c2[5]                   // volume
-          ]);
-        } else {
-          candles30m.push(raw30m[i]);
-        }
+    const asOf = Math.floor(Date.now()/1000);
+    const frames = [
+      ['30m','minute',15,200, rows=>completeDexBuckets(rows,900,2,asOf)],
+      ['1h','hour',1,200, rows=>closedDexCandles(rows,3600,asOf)],
+      ['4h','hour',4,200, rows=>closedDexCandles(rows,14400,asOf)],
+      ['1w','day',1,350, rows=>completeDexBuckets(rows,86400,7,asOf,MONDAY_UTC)],
+    ];
+    for (const [label,unit,aggregate,limit,aggregateClosed] of frames) {
+      try {
+        const rows = await this.fetchOhlcvCandles(network,poolAddress,unit,aggregate,limit,tokenAddress);
+        const candles = aggregateClosed(rows);
+        if(candles.length) timeframes[label] = this.calculateTAFromCandles(candles,label);
+      } catch (err) {
+        console.warn(`⚠️ Error fetching ${label} OHLCV: ${err.message}`);
       }
-      timeframes['30m'] = this.calculateTAFromCandles(candles30m, '30m');
-    } catch (err) {
-      console.warn(`⚠️ Error fetching 30m OHLCV: ${err.message}`);
-    }
-
-    // 2. Таймфрейм 1h (hour/1, aggregate=1, 200 свечей)
-    try {
-      const raw1h = await this.fetchOhlcvCandles(network, poolAddress, 'hour', 1, 200);
-      timeframes['1h'] = this.calculateTAFromCandles(raw1h, '1h');
-    } catch (err) {
-      console.warn(`⚠️ Error fetching 1h OHLCV: ${err.message}`);
-    }
-
-    // 3. Таймфрейм 4h (hour/4, aggregate=4, 200 свечей)
-    try {
-      const raw4h = await this.fetchOhlcvCandles(network, poolAddress, 'hour', 4, 200);
-      timeframes['4h'] = this.calculateTAFromCandles(raw4h, '4h');
-    } catch (err) {
-      console.warn(`⚠️ Error fetching 4h OHLCV: ${err.message}`);
-    }
-
-    // 4. Таймфрейм 1w (day/1, 350 свечей, агрегация по 7 дней в 1 неделю)
-    try {
-      const raw1d = await this.fetchOhlcvCandles(network, poolAddress, 'day', 1, 350);
-      const candles1w = [];
-      for (let i = 0; i < raw1d.length; i += 7) {
-        const chunk = raw1d.slice(i, i + 7);
-        if (chunk.length > 0) {
-          const open = chunk[0][1];
-          const close = chunk[chunk.length - 1][4];
-          const high = Math.max(...chunk.map(c => c[2]));
-          const low = Math.min(...chunk.map(c => c[3]));
-          const volume = chunk.reduce((sum, c) => sum + c[5], 0);
-          candles1w.push([chunk[0][0], open, high, low, close, volume]);
-        }
-      }
-      timeframes['1w'] = this.calculateTAFromCandles(candles1w, '1w');
-    } catch (err) {
-      console.warn(`⚠️ Error fetching 1w OHLCV: ${err.message}`);
     }
 
     // Определение суммарного тренда

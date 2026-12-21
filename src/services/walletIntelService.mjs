@@ -1,3 +1,4 @@
+import { buildDexWalletEvidence } from './dexWalletEvidence.mjs';
 import { TonService } from './tonService.mjs';
 import { AIService } from './aiService.mjs';
 import { getLiquidityLine } from './bybitService.mjs';
@@ -400,7 +401,7 @@ export function buildKnowledgeGraph({ holderWallets = [], devWalletIntel = null,
     for (const event of result.evidence) {
       edges.push({
         source, target: event.to, type: 'shared_funding_source',
-        evidence: { kind: 'shared_source', txId: event.txId, atSec: event.atSec,
+        evidence: { kind: 'shared_source', provider: event.provider, txId: event.txId, atSec: event.atSec,
           inferenceOnly: true },
       });
     }
@@ -416,7 +417,7 @@ export function buildKnowledgeGraph({ holderWallets = [], devWalletIntel = null,
       edges.push({
         source: a.address, target: b.address, type: 'synchronous_entry',
         metadata: { timeDifferenceSec: difference },
-        evidence: { kind: 'time_coincidence', txIds: [a.evidence.txId, b.evidence.txId],
+        evidence: { kind: 'time_coincidence', provider: a.evidence.provider === b.evidence.provider ? a.evidence.provider : 'mixed', txIds: [a.evidence.txId, b.evidence.txId],
           atSec: b.evidence.atSec, inferenceOnly: true },
       });
     }
@@ -469,9 +470,10 @@ export class WalletIntelService {
         }),
       ]);
 
+      const evidence = buildDexWalletEvidence(token, walletIntel, topTrades, Math.floor(Date.now()/1000));
       analyzed.push({
         ...token,
-        walletIntel,
+        walletIntel: { ...walletIntel, knowledgeGraph: evidence.graph, dexEvidence: evidence.summary },
         liquidityClusters,
         topTrades,
         technicalAnalysis,
@@ -712,7 +714,7 @@ export class WalletIntelService {
     const { pair, decimals, totalSupply, poolCreatedAtSec } = poolRes;
 
     // Нормализуем холдеров
-    const parsedOwners = rawOwners.map(owner => {
+    const ownerRows = rawOwners.map(owner => {
       const amount = decimalToNumber(owner.balance, decimals);
       const pct = totalSupply > 0 ? (amount / totalSupply) * 100 : 0;
       return {
@@ -721,6 +723,18 @@ export class WalletIntelService {
         pct
       };
     }).filter(o => o.wallet && o.amount > 0);
+
+    const ownerMap = new Map();
+    for(const row of ownerRows) {
+      if(!ownerMap.has(row.wallet) || ownerMap.get(row.wallet).amount < row.amount) ownerMap.set(row.wallet,row);
+    }
+    const parsedOwners=[...ownerMap.values()].sort((a,b)=>b.amount-a.amount);
+    if(!(totalSupply>0) || !parsedOwners.length ||
+        parsedOwners.reduce((sum,row)=>sum+row.amount,0)>totalSupply*(1+1e-9)) {
+      return { ...fallbackIntel('Недостаточно проверяемых данных о холдерах Robinhood'),
+        holderCoverage:{status:'UNKNOWN',sampledOwners:parsedOwners.length},
+        holderDistribution:{topHolderPct:null,top5Pct:null,highSupplyWallets:null,analyzedWallets:0} };
+    }
 
     const holderDistribution = {
       topHolderPct: toNumber(parsedOwners[0]?.pct, 0),
@@ -830,6 +844,7 @@ export class WalletIntelService {
         wallets: fundingCluster.wallets.map(shortAddress)
       },
       holderDistribution,
+      holderCoverage: { status:'PARTIAL', sampledOwners:parsedOwners.length, historiesFetched:holderWallets.length },
       devWallet: devWallet ? shortAddress(devWallet) : '',
       riskLevel,
       summary: this.buildSummary({

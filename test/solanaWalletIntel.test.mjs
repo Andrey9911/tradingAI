@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { buildDexWalletEvidence } from '../src/services/dexWalletEvidence.mjs';
 import { createContext, SourceTextModule, SyntheticModule } from 'node:vm';
 
 // Test the actual production modules without loading DB, Bybit, or external clients.
@@ -23,6 +24,7 @@ async function loadModule(path, deps = {}, extraSource = '', env = {}) {
 }
 
 const walletDeps = {
+  './dexWalletEvidence.mjs': { buildDexWalletEvidence },
   './tonService.mjs': { TonService: class {} },
   './aiService.mjs': { AIService: class {} },
   './bybitService.mjs': { getLiquidityLine() {} },

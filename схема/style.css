@@ -227,3 +227,16 @@ header p {
         width: auto;
     }
 }
+
+#network svg{width:100%;height:auto;min-height:210px;display:block}
+#network{height:auto;min-height:210px}
+#graphNodes{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.75rem}
+#graphNodes button[aria-pressed=true]{outline:2px solid #5eead4}
+.graph-node{fill:#4f87ed;stroke:#bfdbfe;stroke-width:2;cursor:pointer}
+.graph-node.token{fill:#028477}.graph-node.developer{fill:#895bf3}.graph-node.funding_source{fill:#525c76}
+.graph-edge{stroke:#94a3b8;stroke-width:2}.graph-edge.indirect{stroke:#c4a4fd;stroke-dasharray:6 5}
+.graph-edge.graph-highlight{stroke:#5eead4;stroke-width:4}
+.graph-label{fill:#e2e8f0;font:14px system-ui;paint-order:stroke;stroke:#141a29;stroke-width:3px;pointer-events:none}
+.wallet-widget{position:static;max-width:none;overflow-wrap:anywhere;pointer-events:auto}
+.evidence-list{overflow-wrap:anywhere;margin-top:1rem}
+.evidence-list li,#widgetEvidence li{margin:.5rem 0}

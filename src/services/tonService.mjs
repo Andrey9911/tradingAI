@@ -239,7 +239,7 @@ export class TonService {
 
       if (onStatusUpdate) await onStatusUpdate('🕵️ TON Intel: Анализирую топ-холдеров...');
       const holdersResponse = await this.getJettonHolders(accountId, 10);
-      const holderRows = extractHolderRows(holdersResponse)
+      const holderCandidates = extractHolderRows(holdersResponse)
         .map(row => {
           const owner = holderOwnerAddress(row);
           const balance = holderBalance(row);
@@ -252,7 +252,17 @@ export class TonService {
             pct,
           };
         })
-        .filter(row => row.owner && bigintFrom(row.balance) > 0n);
+        .filter(row => row.normalizedOwner && bigintFrom(row.balance) > 0n);
+      if(bigintFrom(totalSupplyRaw)<=0n || !holderCandidates.length)
+        return unknownTonIntel('Недостаточно проверяемых данных о холдерах или выпуске TON');
+      const byOwner=new Map();
+      for(const row of holderCandidates) {
+        if(!byOwner.has(row.normalizedOwner) || bigintFrom(byOwner.get(row.normalizedOwner).balance) < bigintFrom(row.balance))
+          byOwner.set(row.normalizedOwner,row);
+      }
+      const holderRows=[...byOwner.values()].sort((a,b)=>bigintFrom(a.balance)>bigintFrom(b.balance)?-1:bigintFrom(a.balance)<bigintFrom(b.balance)?1:0);
+      if(holderRows.reduce((sum,row)=>sum+bigintFrom(row.balance),0n)>bigintFrom(totalSupplyRaw))
+        return unknownTonIntel('Балансы выборки превышают выпуск TON');
 
       const topHolderPct = toNumber(holderRows[0]?.pct, 0);
       const top5Pct = holderRows.slice(0, 5).reduce((sum, row) => sum + row.pct, 0);
@@ -281,6 +291,8 @@ export class TonService {
           highSupplyWallets,
           analyzedWallets: Math.min(holderRows.length, 10),
         },
+        holderCoverage:{status:'PARTIAL',sampledOwners:holderRows.length},
+        knowledgeGraph:{nodes:holderRows.map(row=>({address:row.normalizedOwner,pct:row.pct,roles:['holder',...(adminTopHolder===row?['admin']:[])]})),edges:[]},
         devWallet,
         devSupplyPct: adminTopHolder ? Number(adminTopHolder.pct.toFixed(2)) : 0,
         renouncedOwnership: !hasActiveAdmin,
