@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { createFootprintCache } from '../services/extensionFootprintCache.mjs';
 import { runUserSignalAnalysis } from './signals.mjs';
 import { supabase } from '../db/supabaseClient.mjs';
 import { readVisionModels, saveVisionModels } from '../services/modelRouting/modelStore.mjs';
@@ -20,9 +21,31 @@ function botContext(bot, userId) {
     reply: (text, options) => bot.api.sendMessage(userId, text, options),
   };
 }
-export function createExtensionApiRouter(bot) {
+export function createExtensionApiRouter(bot, { footprintCache = createFootprintCache() } = {}) {
   const router = Router();
   router.use(requireExtensionToken);
+  router.get('/api/extension/link-status', async (req,res)=>{
+    const owner=Number(process.env.OWNER_ID);
+    if(!Number.isSafeInteger(owner)||owner<=0) return res.json({api:true,telegram:'SERVER_NOT_CONFIGURED'});
+    if(typeof req.query.telegramUserId!=='string'||req.query.telegramUserId!==String(owner))
+      return res.json({api:true,telegram:'OWNER_NOT_MATCHED'});
+    try {
+      const chat=await bot.api.getChat(owner,AbortSignal.timeout(5000));
+      return res.json({api:true,telegram:chat?.id===owner && chat.type==='private'?'OWNER_CHAT_OK':'CHAT_UNVERIFIED'});
+    } catch { return res.json({api:true,telegram:'CHAT_UNVERIFIED'}); }
+  });
+  router.get('/api/extension/footprint', async (_req,res)=>{
+    try { return res.json({snapshot:await footprintCache.read()}); }
+    catch { return res.status(500).json({message:'Не удалось прочитать кеш footprint.'}); }
+  });
+  router.put('/api/extension/footprint', async (req,res)=>{
+    try { return res.json({snapshot:await footprintCache.write(req.body)}); }
+    catch(err) {
+      if(err instanceof RangeError || err instanceof TypeError)
+        return res.status(400).json({message:'Некорректный снимок footprint.'});
+      return res.status(500).json({message:'Не удалось записать кеш footprint.'});
+    }
+  });
   router.get('/api/extension/models', async (_req, res) => {
     try { res.json(await readVisionModels()); }
     catch (error) { res.status(500).json({ message: error.message }); }

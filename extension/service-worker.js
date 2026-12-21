@@ -1,20 +1,6 @@
+import { startFootprint,stopFootprint,footprintState } from './footprint/socket.mjs';
 const DEFAULT_SETTINGS = { apiBaseUrl: 'http://localhost:3333', extensionToken: '', telegramUserId: '' };
 
-//Подключение обработчика откладки для вебсокетов (для сигналов)
-function attachDebugger(tabId) {
-  chrome.debugger.attach({ tabId }, '1.3', () => {
-    chrome.debugger.sendCommand({ tabId }, 'Network.enable');
-  });
-  chrome.debugger.onEvent.addListener((source, method, params) => {
-    if (method === 'Network.webSocketFrameReceived') {
-      const payload = params.response.payloadData;
-      if (payload.includes('{"type":"signal"')) {
-        const signal = JSON.parse(payload);
-        return signal;
-      }
-    }
-  });
-}
 async function settings() {
   const stored = await chrome.storage.local.get('settings');
   return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
@@ -112,15 +98,42 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 80 });
         sendResponse({ ok: true, image }); break;
       }
-      case 'LOAD_MARKET_DATA': {
-        const tab = await activeTab();
-        console.log('Подключение обработчика откладки...');
-        attachDebugger(tab.id);break;
-
-        const result = await api('/api/extension/vision', { method: 'POST', body: JSON.stringify(message.payload) });
-        sendResponse({ ok: true, verdict: result.verdict }); break;
-        
+      case 'GET_EXTENSION_LINK_STATUS': {
+        const config=await settings();
+        const q=new URLSearchParams({telegramUserId:config.telegramUserId});
+        sendResponse({ok:true,status:await api('/api/extension/link-status?'+q)});break;
       }
+      case 'LIVE_FOOTPRINT_PREFILL': {
+        const tab=await activeTab();
+        const url=new URL(tab.url);
+        if (!['www.coinglass.com','coinglass.com'].includes(url.hostname) || url.protocol!=='https:' ||
+            !/^\/footprint\/?$/.test(url.pathname)) {sendResponse({ok:true,context:{}});break;}
+        const [result]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>{
+          const label=document.querySelector('.TopBar_pairLab__9jlwV')?.textContent?.trim().toUpperCase()??'';
+          const symbol=label.match(/^([A-Z0-9]{2,20})\s*\/?\s*USDT(?:\.P|\s+PERP)?$/)?.[1];
+          const options=new Set([...document.querySelectorAll('.ui_selBox__EKSfz')].map(node=>{
+            const text=(node.querySelector('button[aria-expanded], [role="combobox"], [aria-selected="true"]')?.textContent??node.textContent??'').trim();
+            const match=text.match(/^(\d+)\s*(m|min|h|d|м|ч|д)$/i);
+            return match?Number(match[1])*({h:60,d:1440,'ч':60,'д':1440}[match[2].toLowerCase()]??1):null;
+          }).filter(Boolean));
+          return {symbol:symbol?symbol+'USDT':'',intervalMin:options.size===1?[...options][0]:null};
+        }});
+        sendResponse({ok:true,context:result?.result??{}});break;
+      }
+      case 'LIVE_FOOTPRINT_START':
+        startFootprint(message.symbol,message.intervalMin);sendResponse({ok:true,state:footprintState()});break;
+      case 'LIVE_FOOTPRINT_STOP':
+        stopFootprint();sendResponse({ok:true,state:footprintState()});break;
+      case 'LIVE_FOOTPRINT_STATE': sendResponse({ok:true,state:footprintState()});break;
+      case 'LIVE_FOOTPRINT_SAVE': {
+        const current=footprintState().snapshot;
+        if(!current || current.symbol!==message.symbol || current.intervalMin!==message.intervalMin)
+          throw new Error('Для этой пары и таймфрейма ещё нет сделок. Запусти сбор.');
+        const data=await api('/api/extension/footprint',{method:'PUT',body:JSON.stringify(current)});
+        sendResponse({ok:true,data});break;
+      }
+      case 'LIVE_FOOTPRINT_CACHE':
+        sendResponse({ok:true,data:await api('/api/extension/footprint')});break;
       case 'GET_MACRO': sendResponse({ ok: true, data: await macroData() }); break;
       case 'GET_ARCHIVE': {
         const config = await settings();
