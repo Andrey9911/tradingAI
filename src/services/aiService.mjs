@@ -71,7 +71,7 @@ export class AIService {
    * @returns {Promise<{ choices?: unknown[], error?: unknown }>}
    */
   async chatWithModelFallback(opts, onStatusUpdate) {
-    const { messages, max_tokens=512, temperature=0.7, response_format, signal } = opts;
+    const { messages, max_tokens, response_format, signal } = opts;
     const {body}=await routeOpenRouter({
       route:'chat', apiUrl:this.apiUrl, apiKey:this.apiKey, models:this.models ?? await getOpenRouterFreeModels(),
       signal, onStatusUpdate,
