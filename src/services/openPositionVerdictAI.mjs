@@ -52,7 +52,7 @@ export async function reviewPositionWithFreeModels({apiUrl,apiKey,models,payload
   }];
   try {
     const {value}=await routeOpenRouter({
-      route:'position',apiUrl,apiKey,models:candidates,signal,
+      route:'position',operation:'position_verdict',apiUrl,apiKey,models:candidates,signal,
       maxAttempts:3,onAttempt:log,
       request:{messages,max_tokens:384,temperature:0.1},
       validate:body=>{
