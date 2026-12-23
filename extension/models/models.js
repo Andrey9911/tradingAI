@@ -26,6 +26,7 @@ function render() {
 async function load() {
   const result = await send('GET_MODELS');
   if (!result.ok) return status(result.error, true);
+  $('freeRouterEnabled').checked = result.data.freeRouterEnabled !== false;
   active = result.data.activeModels; savedModels = result.data.models || [];
   $('updated').textContent = result.data.lastUpdatedAt ? `Обновлено: ${new Date(result.data.lastUpdatedAt).toLocaleString('ru-RU')}` : 'Ещё не обновлялось';
   render();
@@ -49,4 +50,11 @@ $('search').addEventListener('click', async () => {
   } finally { $('search').disabled = false; }
 });
 $('replace').addEventListener('click', () => save(found.map((model) => model.id)));
+$('freeRouterEnabled').addEventListener('change', async () => {
+  const checkbox = $('freeRouterEnabled'); checkbox.disabled = true;
+  try { const result = await send('SAVE_MODELS', {freeRouterEnabled:checkbox.checked});
+    if (!result.ok) {checkbox.checked = !checkbox.checked; status(result.error,true);} else status('Настройка роутера сохранена.');
+  } catch (error) {checkbox.checked = !checkbox.checked; status(error.message,true);}
+  finally {checkbox.disabled = false;}
+});
 load();

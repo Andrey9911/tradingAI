@@ -52,7 +52,7 @@ function boundedWork(task, signal) {
 
 export function makePositionAlertWorker({list,sync,quote,context,notify,explain,loadBehavior,setAlert=async()=>{},
   now=Date.now, pause=delay, onError=console.error, active=()=>true,
-  reportVerdict, isPositionOpen=()=>true, verdictTimeoutMs=25000}) {
+  reportVerdict, isPositionOpen=()=>true, verdictTimeoutMs=100000}) {
   const seen=new Map();
   const entryVerdicts=new Set();
   const markets=new Map();

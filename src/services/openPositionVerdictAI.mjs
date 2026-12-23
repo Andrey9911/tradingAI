@@ -35,8 +35,8 @@ export async function reviewPositionWithFreeModels({apiUrl,apiKey,models,payload
   if (!apiKey?.trim()) throw new PositionVerdictError(['NO_KEY']);
   const configured=[...new Set(models.filter(isFreeModel))];
   if (!configured.length) throw new PositionVerdictError(['NO_MODEL']);
-  // Preserve the saved order. Use the free router if there's a remaining attempt.
-  const candidates=[...new Set([...configured,FREE_ROUTER])].slice(0,3);
+  // The shared store places the enabled free router first.
+  const candidates=configured.slice(0,3);
   const hourly=b=>Number.isFinite(payload.market?.[b]);
   const missing=['price1h','oi1h','relativeVolume'].filter(key=>!hourly(key));
   const complete=!missing.length;

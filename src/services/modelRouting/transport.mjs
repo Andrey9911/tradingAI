@@ -7,7 +7,7 @@ export const FREE_ROUTER='openrouter/free';
 const ROUTE_TIMEOUTS = new Map([
   ['chat', { total:190_000, request:90_000 }],
   ['vision', { total:55_000, request:25_000 }],
-  ['position', { total:19_000, request:6_200 }],
+  ['position', { total:95_000, request:30_000 }],
 ]);
 const DEFAULT_TIMEOUTS = { total:35_000, request:12_000 };
 
@@ -50,6 +50,20 @@ function failure(status, body, headers) {
   return ['HTTP',false];
 }
 
+async function waitForRetry(ms, signal) {
+  signal.throwIfAborted();
+  await new Promise(resolve => {
+    const timer=setTimeout(done,ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort',done);
+      resolve();
+    }
+    signal.addEventListener('abort',done,{once:true});
+  });
+  signal.throwIfAborted();
+}
+
 async function withAbort(task, signal) {
   signal.throwIfAborted();
   let abort;
@@ -84,7 +98,7 @@ export async function routeOpenRouter({
     const attempt=AbortSignal.timeout(timeouts.request);
     const combined=AbortSignal.any([total,attempt,...(signal?[signal]:[])]);
     const started=Date.now();
-    let code,again=true,status,truncation;
+    let code,again=true,status,truncation,diagnostics,waitMs=0;
     try {
       const response=await withAbort(()=>fetch(apiUrl,{
         method:'POST',signal:combined,
@@ -99,6 +113,14 @@ export async function routeOpenRouter({
       } catch (error) { if (combined.aborted) throw error; }
       if (!response.ok || body?.error) {
         [code,again]=failure(!response.ok ? status : (Number(body.error.code)||502),body,response.headers);
+        if (status===429 || Number(body?.error?.code)===429) {
+          const retry=response.headers?.get?.('retry-after');
+          const seconds=retry == null ? NaN : Number(retry);
+          const retryAfterMs=Number.isFinite(seconds) ? Math.max(0,seconds*1000) : Math.max(0,Date.parse(retry)-Date.now());
+          diagnostics={limitSource:body?.error?.metadata?.limit_source,provider:body?.error?.metadata?.provider_name,
+            retryAfterMs:Number.isFinite(retryAfterMs)?Math.ceil(retryAfterMs):undefined};
+          waitMs=code==='PROVIDER' ? (diagnostics.retryAfterMs ?? 500+Math.floor(Math.random()*250)) : 0;
+        }
       } else {
         const checked=validate(body);
         if ('value' in checked) {
@@ -122,9 +144,14 @@ export async function routeOpenRouter({
     failed.push(code);
     const next=again && index+1<candidates.length && !total.aborted && !signal?.aborted;
     logModelRouting({route,event:next?'retry':'failed',model,http:status,code,attempt:index+1,
-      durationMs:Date.now()-started,...truncation});
+      durationMs:Date.now()-started,...truncation,...diagnostics});
     onAttempt?.({model,code,...(status!=null?{http:status}:{})});
     if (!next) break;
+    if (waitMs>0) {
+      try {
+        await waitForRetry(Math.min(waitMs,timeouts.total),AbortSignal.any([total,...(signal?[signal]:[])]));
+      } catch { break; }
+    }
     if (onStatusUpdate) {
       // UI failure never counts as a provider failure or triggers an extra model call.
       const progress=AbortSignal.any([total,AbortSignal.timeout(2000),...(signal?[signal]:[])]);

@@ -113,3 +113,25 @@ test('truncation logging omits missing or malformed usage and unrecognized opera
   assert.equal('operation' in logged,false);
   assert.doesNotMatch(JSON.stringify(logged),/PRIVATE/);
 });
+
+
+test('provider 429 respects Retry-After and logs bounded diagnostic fields',async t=>{
+  const printed=[]; let calls=0; const started=Date.now();
+  t.mock.method(console,'warn',(...args)=>printed.push(args));
+  t.mock.method(globalThis,'fetch',async()=>{
+    if (++calls>1) return response(200,good);
+    return {...response(429,{error:{metadata:{limit_source:'upstream_provider_shared_pool',provider_name:'Test Provider'}}}),headers:new Headers({'retry-after':'0.02'})};
+  });
+  await run();
+  assert.ok(Date.now()-started>=15);
+  assert.equal(printed[0][1].retryAfterMs,20);
+  assert.equal(printed[0][1].provider,'Test Provider');
+  assert.equal(printed[0][1].limitSource,'upstream_provider_shared_pool');
+});
+
+test('cancelling during provider cooldown prevents the next request',async t=>{
+  const controller=new AbortController(); let calls=0;
+  t.mock.method(globalThis,'fetch',async()=>{calls++;return {...response(429,{error:{metadata:{limit_source:'upstream_provider_shared_pool'}}}),headers:new Headers({'retry-after':'60'})};});
+  const timer=setTimeout(()=>controller.abort(),20);
+  try {await assert.rejects(run({signal:controller.signal}));assert.equal(calls,1);} finally {clearTimeout(timer);}
+});

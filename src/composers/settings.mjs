@@ -1,7 +1,7 @@
 import { Composer, InlineKeyboard } from 'grammy';
 import { getTokenDiscoveryFilters } from '../services/tokenDiscoveryService.mjs';
 import { saveUserSettingsFromSession } from '../db/userSettingsService.mjs';
-import { readVisionModels, changeVisionModels } from '../services/modelRouting/modelStore.mjs';
+import { readVisionModels, changeVisionModels, saveVisionModels } from '../services/modelRouting/modelStore.mjs';
 import { RESEARCH_TELEGRAM_CHANNELS, setResearchTelegramChannels } from '../services/telegramScraperService.mjs';
 import {
   addWatchedChannel,
@@ -47,8 +47,8 @@ function parseNumber(input) {
   return Number.isFinite(num) ? num : NaN;
 }
 
-function buildModelsKeyboard(models) {
-  const keyboard = new InlineKeyboard().text('➕ Добавить', 'settings_models_add').row();
+function buildModelsKeyboard(models, freeRouterEnabled) {
+  const keyboard = new InlineKeyboard().text(`${freeRouterEnabled ? '☑️' : '⬜'} openrouter/free первым`, 'settings_models_router').row().text('➕ Добавить', 'settings_models_add').row();
   models.forEach((model, index) => {
     keyboard.text(model, `settings_model_${index}`).row();
   });
@@ -57,12 +57,12 @@ function buildModelsKeyboard(models) {
 
 async function showModelsMenu(ctx, edit = false) {
   try {
-    const { activeModels } = await readVisionModels();
+    const { activeModels, freeRouterEnabled } = await readVisionModels();
     ctx.session.openRouterMenuModels = activeModels;
-    const options = { reply_markup: buildModelsKeyboard(activeModels) };
+    const options = { reply_markup: buildModelsKeyboard(activeModels, freeRouterEnabled) };
     const text = activeModels.length
       ? '🤖 Модели OpenRouter\n\nЭтот список общий с расширением.'
-      : '🤖 Модели OpenRouter\n\nСписок пуст. Для текстовых запросов используется бесплатный роутер.';
+      : '🤖 Модели OpenRouter\n\nСписок сохранённых моделей пуст.';
     if (edit && ctx.callbackQuery?.message) await ctx.editMessageText(text,options);
     else await ctx.reply(text,options);
   } catch {
@@ -124,6 +124,12 @@ export async function showSettingsMenu(ctx) {
 
   await ctx.reply(text, { parse_mode: 'HTML', reply_markup: keyboard });
 }
+
+settingsComposer.callbackQuery('settings_models_router', async ctx => {
+  await ctx.answerCallbackQuery().catch(()=>{});
+  try { const saved=await readVisionModels(); await saveVisionModels(undefined,!saved.freeRouterEnabled); await showModelsMenu(ctx,true); }
+  catch (error) { await ctx.reply(error.message); }
+});
 
 settingsComposer.callbackQuery('settings_models', async (ctx) => {
   await ctx.answerCallbackQuery().catch(() => { });

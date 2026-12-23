@@ -34,7 +34,7 @@ test('bot follows the shared extension file, order, Telegram edits and read fail
   });
 
   assert.deepEqual(await aiModule.getOpenRouterFreeModels(),['openrouter/free']);
-  await disk.saveVisionModels([b,a]);
+  await disk.saveVisionModels([b,a],false);
   await instance.chatWithModelFallback({messages:[]});
   assert.equal(requests.at(-1),b);
   await disk.saveVisionModels([a,b]);
@@ -56,6 +56,11 @@ test('bot follows the shared extension file, order, Telegram edits and read fail
   assert.deepEqual(await aiModule.getOpenRouterFreeModels(),[a,b,c,d]);
   await disk.saveVisionModels([d]);
   assert.deepEqual(await aiModule.getOpenRouterFreeModels(),[d]);
+  await disk.saveVisionModels(undefined,true);
+  assert.deepEqual(await disk.getOpenRouterFreeModels(),['openrouter/free',d]);
+  await disk.saveVisionModels(undefined,false);
+  assert.deepEqual(await disk.getOpenRouterFreeModels(),[d]);
+  await disk.saveVisionModels(undefined,true);
   await disk.changeVisionModels(()=>[]);
   assert.deepEqual(JSON.parse(await readFile(file,'utf8')).activeModels,[]);
   assert.deepEqual(await aiModule.getOpenRouterFreeModels(),['openrouter/free']);
@@ -90,7 +95,7 @@ test('chat allows a slow response body without extending position or vision budg
   timers.length=0;
   position=true;
   await ai.reviewOpenPosition({kind:'WATCH'});
-  assert.deepEqual(timers,[19000,6200]);
+  assert.deepEqual(timers,[95000,30000]);
 
   timers.length=0;
   position=false;

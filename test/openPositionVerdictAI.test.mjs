@@ -45,8 +45,8 @@ test('upstream 429 and truncated response rotate to a third free route',async t=
     if (models.length===2) return api(200,{choices:[{finish_reason:'length'}]});
     return api(200,valid);
   });
-  assert.match(await run(),/Давление сохраняется/);
-  assert.deepEqual(models,['demo/first:free','demo/second:free','openrouter/free']);
+  assert.match(await run({models:['openrouter/free','demo/first:free','demo/second:free']}),/Давление сохраняется/);
+  assert.deepEqual(models,['openrouter/free','demo/first:free','demo/second:free']);
 });
 
 test('cancellation and missing key do not send traffic',async t=>{

@@ -130,7 +130,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: true }); break;
       case 'GET_MODELS': sendResponse({ ok: true, data: await api('/api/extension/models') }); break;
       case 'SEARCH_MODELS': sendResponse({ ok: true, data: await api('/api/extension/models/search', { method: 'POST' }) }); break;
-      case 'SAVE_MODELS': sendResponse({ ok: true, data: await api('/api/extension/models', { method: 'PUT', body: JSON.stringify({ activeModels: message.activeModels }) }) }); break;
+      case 'SAVE_MODELS': sendResponse({ ok: true, data: await api('/api/extension/models', { method: 'PUT', body: JSON.stringify({ activeModels: message.activeModels, freeRouterEnabled: message.freeRouterEnabled }) }) }); break;
       case 'ANALYZE_SCREENSHOT': {
         const result = await api('/api/extension/vision', { method: 'POST', body: JSON.stringify(message.payload) });
         sendResponse({ ok: true, verdict: result.verdict, model: result.model }); break;

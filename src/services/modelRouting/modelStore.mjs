@@ -15,9 +15,10 @@ export async function readVisionModels() {
     if (!Array.isArray(data?.activeModels) || data.activeModels.length > 5 ||
         new Set(data.activeModels).size !== data.activeModels.length || !data.activeModels.every(freeVisionId))
       throw new Error('Повреждён сохранённый список моделей.');
-    return data;
+    if (data.freeRouterEnabled != null && typeof data.freeRouterEnabled !== 'boolean') throw new Error('Некорректный флаг бесплатного роутера.');
+    return {...data, freeRouterEnabled:data.freeRouterEnabled ?? true};
   } catch (error) {
-    if (error.code === 'ENOENT') return { activeModels: [], models: [], lastUpdatedAt: null };
+    if (error.code === 'ENOENT') return { activeModels: [], models: [], lastUpdatedAt: null, freeRouterEnabled:true };
     throw error;
   }
 }
@@ -34,8 +35,8 @@ function validateIds(ids, allowEmpty = false) {
     throw new Error('Укажите до пяти уникальных идентификаторов бесплатных моделей формата provider/model:free.');
 }
 
-async function persistModels(ids, metadata) {
-  const data = {activeModels:ids, models:metadata, lastUpdatedAt:new Date().toISOString()};
+async function persistModels(ids, metadata, freeRouterEnabled = true) {
+  const data = {activeModels:ids, models:metadata, freeRouterEnabled, lastUpdatedAt:new Date().toISOString()};
   await mkdir(dirname(file),{recursive:true});
   const temporary=`${file}.${randomUUID()}.tmp`;
   try {
@@ -56,10 +57,15 @@ async function catalogMetadata(ids) {
   return ids.map(id=>byId.get(id));
 }
 
-export function saveVisionModels(ids) {
+export function saveVisionModels(ids, freeRouterEnabled) {
   return enqueueUpdate(async () => {
-    validateIds(ids);
-    return persistModels(ids,await catalogMetadata(ids));
+    if (ids === undefined && freeRouterEnabled === undefined) throw new Error('Не указаны настройки моделей.');
+    const previous = await readVisionModels().catch(error=>{ if (ids == null) throw error; return {freeRouterEnabled:OPENROUTER_FREE_MODELS.includes(FREE_ROUTER)}; });
+    const enabled = freeRouterEnabled ?? previous.freeRouterEnabled;
+    if (typeof enabled !== 'boolean') throw new Error('Некорректный флаг бесплатного роутера.');
+    const selected = ids ?? previous.activeModels;
+    validateIds(selected,true);
+    return persistModels(selected, ids == null ? previous.models : await catalogMetadata(selected), enabled);
   });
 }
 
@@ -74,7 +80,7 @@ export function changeVisionModels(change) {
     const metadata = ids.some(id=>!old.has(id))
       ? await catalogMetadata(ids)
       : (Array.isArray(previous.models) ? previous.models : []).filter(item=>ids.includes(item?.id));
-    return persistModels(ids,metadata);
+    return persistModels(ids,metadata,previous.freeRouterEnabled);
   });
 }
 
@@ -84,8 +90,8 @@ let warnedOnRead = false;
 
 export async function getOpenRouterFreeModels() {
   try {
-    const {activeModels} = await readVisionModels();
-    OPENROUTER_FREE_MODELS = Object.freeze(activeModels.length ? [...activeModels] : [FREE_ROUTER]);
+    const {activeModels,freeRouterEnabled} = await readVisionModels();
+    OPENROUTER_FREE_MODELS = Object.freeze(freeRouterEnabled ? [FREE_ROUTER,...activeModels.filter(id=>id!==FREE_ROUTER)] : activeModels.filter(id=>id!==FREE_ROUTER));
     warnedOnRead = false;
   } catch {
     // A corrupt or temporarily unreadable file must not wipe the last working in-memory route.

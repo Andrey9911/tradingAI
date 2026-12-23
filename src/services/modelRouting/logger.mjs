@@ -11,7 +11,7 @@ export function safeModelId(value) {
 }
 
 export function logModelRouting({ route, event, model, http, code, attempt, durationMs, operation,
-  max_tokens, completion_tokens, reasoning_tokens } = {}) {
+  max_tokens, completion_tokens, reasoning_tokens, limitSource, provider, retryAfterMs } = {}) {
   if (!routes.has(route) || !events.has(event)) return;
   const entry={route,event};
   if (safeModelId(model)) entry.model=model;
@@ -20,6 +20,11 @@ export function logModelRouting({ route, event, model, http, code, attempt, dura
   if (numberIn(attempt,1,100)) entry.attempt=attempt;
   if (numberIn(durationMs,0,600000)) entry.durationMs=durationMs;
   if (operations.has(operation)) entry.operation=operation;
+  if (code==='QUOTA' || code==='PROVIDER') {
+    if (typeof limitSource==='string' && /^[a-z0-9_:-]{1,100}$/i.test(limitSource)) entry.limitSource=limitSource;
+    if (typeof provider==='string' && /^[a-z0-9 ._()-]{1,80}$/i.test(provider)) entry.provider=provider;
+    if (Number.isSafeInteger(retryAfterMs) && retryAfterMs>=0) entry.retryAfterMs=retryAfterMs;
+  }
   if (code==='TRUNCATED') {
     if (numberIn(max_tokens,1,Number.MAX_SAFE_INTEGER)) entry.max_tokens=max_tokens;
     if (numberIn(completion_tokens,0,Number.MAX_SAFE_INTEGER)) entry.completion_tokens=completion_tokens;

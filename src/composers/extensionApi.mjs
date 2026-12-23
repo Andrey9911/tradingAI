@@ -98,7 +98,7 @@ export function createExtensionApiRouter(bot, { footprintCache = createFootprint
     catch (error) { res.status(502).json({ message: error.message }); }
   });
   router.put('/api/extension/models', async (req, res) => {
-    try { res.json(await saveVisionModels(req.body?.activeModels)); }
+    try { res.json(await saveVisionModels(req.body?.activeModels, req.body?.freeRouterEnabled)); }
     catch (error) { res.status(400).json({ message: error.message }); }
   });
   router.post('/api/extension/analyze', async (req, res) => {
