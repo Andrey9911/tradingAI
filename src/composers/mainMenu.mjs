@@ -1,4 +1,5 @@
 import { Composer, Keyboard, InlineKeyboard } from 'grammy';
+import { POI_FLOW_MENU } from './poiFlow.mjs';
 import { showAssets } from './assets.mjs';
 import { showLimitOrders } from './orders.mjs';
 import { runSignalSearch, runUserSignalAnalysis } from './signals.mjs';
@@ -30,6 +31,7 @@ export function buildMainMenuKeyboard() {
     .text('⚡ Позиции (фьючи)')
     .text('📊 Анализ сделок').row()
     .text('📋 Журнал макро-данных').row()
+    .text(POI_FLOW_MENU).row()
     .text('📡 Просматриваемые каналы').row()
     .resized();
 }

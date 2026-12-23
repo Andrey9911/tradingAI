@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { orderFlowStore } from '../services/orderFlowStore.mjs';
+import { poiWatchSchema } from '../services/poiFlowMonitor.mjs';
 import { createFootprintCache } from '../services/extensionFootprintCache.mjs';
 import { runUserSignalAnalysis } from './signals.mjs';
 import { supabase } from '../db/supabaseClient.mjs';
@@ -21,7 +23,7 @@ function botContext(bot, userId) {
     reply: (text, options) => bot.api.sendMessage(userId, text, options),
   };
 }
-export function createExtensionApiRouter(bot, { footprintCache = createFootprintCache() } = {}) {
+export function createExtensionApiRouter(bot, { footprintCache = createFootprintCache(), poiMonitor = null } = {}) {
   const router = Router();
   router.use(requireExtensionToken);
   router.get('/api/extension/link-status', async (req,res)=>{
@@ -45,6 +47,47 @@ export function createExtensionApiRouter(bot, { footprintCache = createFootprint
         return res.status(400).json({message:'Некорректный снимок footprint.'});
       return res.status(500).json({message:'Не удалось записать кеш footprint.'});
     }
+  });
+  router.get('/api/extension/order-flow', async (req,res)=>{
+    const symbol=req.query.symbol;
+    if(symbol!==undefined&&(typeof symbol!=='string'||!/^[A-Z0-9]{2,20}USDT$/.test(symbol)))return res.status(400).json({message:'Некорректная пара.'});
+    try{return res.json({session:await orderFlowStore.read(symbol??null)});}
+    catch{return res.status(500).json({message:'Не удалось прочитать историю Order Flow.'});}
+  });
+  router.post('/api/extension/order-flow', async (req,res)=>{
+    try{return res.json(await orderFlowStore.append(req.body));}
+    catch(e){return res.status(e instanceof RangeError||e.name==='ZodError'?400:500).json({message:'Пакет Order Flow не сохранён.'});}
+  });
+  // The token protects all routes; an explicit owner ID is also required for
+  // creating/stopping a long-running watch which may notify the owner in Telegram.
+  const ownerMatches=value=>typeof value==='string'&&value===String(process.env.OWNER_ID)&&/^[1-9]\d*$/.test(value);
+  router.get('/api/extension/poi-watch', (req,res)=>{
+    if(!ownerMatches(req.query.telegramUserId))return res.status(403).json({message:'Только владелец может просматривать мониторинг.'});
+    return res.json({state:poiMonitor?.status()??{status:'IDLE',watch:null}});
+  });
+  router.put('/api/extension/poi-watch', async (req,res)=>{
+    const {telegramUserId,...input}=req.body??{};
+    if(!ownerMatches(telegramUserId))return res.status(403).json({message:'Подтверди ID владельца в настройках расширения.'});
+    if(!poiMonitor)return res.status(503).json({message:'Мониторинг недоступен.'});
+    const parsed=poiWatchSchema.safeParse(input);
+    if(!parsed.success)return res.status(400).json({message:'Некорректная пара, таймфрейм или порог ATR.'});
+    try{
+      const owner=Number(telegramUserId);
+      if(!Number.isSafeInteger(owner))return res.status(403).json({message:'Некорректный ID владельца.'});
+      const chat=await bot.api.getChat(owner,AbortSignal.timeout(5000));
+      if(chat?.id!==owner||chat.type!=='private')return res.status(403).json({message:'Личный чат Telegram не подтверждён.'});
+      return res.json({state:await poiMonitor.arm(parsed.data)});
+    }catch{return res.status(502).json({message:'Не удалось запустить мониторинг: проверь связь с Telegram.'});}
+  });
+  router.post('/api/extension/poi-watch/stop', async (req,res)=>{
+    if(!ownerMatches(req.body?.telegramUserId))return res.status(403).json({message:'Только владелец может остановить мониторинг.'});
+    try{return res.json({state:poiMonitor?await poiMonitor.stop():{status:'IDLE',watch:null}});}
+    catch{return res.status(500).json({message:'Не удалось остановить мониторинг.'});}
+  });
+  router.post('/api/extension/poi-watch/save', async (req,res)=>{
+    if(!ownerMatches(req.body?.telegramUserId))return res.status(403).json({message:'Только владелец может сохранять мониторинг.'});
+    if(!poiMonitor)return res.status(503).json({message:'Мониторинг недоступен.'});
+    await poiMonitor.persist();return res.json({error:poiMonitor.status().flowSaveError??null});
   });
   router.get('/api/extension/models', async (_req, res) => {
     try { res.json(await readVisionModels()); }

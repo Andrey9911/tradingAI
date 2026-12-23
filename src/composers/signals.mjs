@@ -1,5 +1,6 @@
 import { AuthService } from '../services/authService.mjs';
 import { BybitService, getLiquidityLine } from '../services/bybitService.mjs';
+import {orderFlowStore,compactFlowContext} from '../services/orderFlowStore.mjs';
 import { AIService } from '../services/aiService.mjs';
 import { TelegramScraperService } from '../services/telegramScraperService.mjs';
 import { InlineKeyboard, InputFile } from 'grammy';
@@ -858,8 +859,11 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     // 3. Aggregate data for AI
     await updateStatus('🤖 Формирую отчет с помощью нейросети...');
     
+    const orderFlowContext=analysisRoute==='CEX_ONLY'&&linearInstrument
+      ? await orderFlowStore.read(symbol).then(s=>compactFlowContext(s,symbol)).catch(()=>null):null;
     const aggregatedData = {
       ticker: resolvedTicker,
+      ...(orderFlowContext?{orderFlowContext}:{}),
       direction,
       description,
       market: {

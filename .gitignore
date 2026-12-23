@@ -10,3 +10,5 @@
 /data/extension-openrouter-models.json
 /data/extension-openrouter-models.json
 /data/extension-footprint.tsv*
+
+/data/extension-order-flow.json*

@@ -1,4 +1,5 @@
 import { Bot, session } from 'grammy';
+import {createPoiFlowComposer} from './composers/poiFlow.mjs';
 import {mainMenuComposer} from './composers/mainMenu.mjs'
 import {assetsComposer} from './composers/assets.mjs'
 import {ordersComposer} from './composers/orders.mjs'
@@ -17,7 +18,7 @@ import {web3DiscoveryComposer} from './composers/web3Discovery.mjs'
 
 // ... ваши импорты композеров
 
-export function createBot(token) {
+export function createBot(token,{poiMonitor=null,sendFlowReport=null}={}) {
   const bot = new Bot(token);
 
   // Warm the macro calendar once; errors stay available in the journal and never block bot startup.
@@ -76,6 +77,7 @@ export function createBot(token) {
     await next();
   });
 
+  if(poiMonitor)bot.use(createPoiFlowComposer(poiMonitor,{sendReport:sendFlowReport}));
   bot.use(tradeBehaviorAnalysisComposer);
   bot.use(mainMenuComposer);
   bot.use(assetsComposer);

@@ -29,6 +29,59 @@ async function api(path, options = {}) {
   return payload;
 }
 
+// Save only normalized public frames in bounded batches through the existing authenticated API.
+let flowSaved=null,flowSaving=null,flowSaveError=null;
+async function persistFlow(){
+  if(flowSaving)return flowSaving;
+  const session=footprintState().flow;
+  if(!session||!session.frames.length)return;
+  const key=session.symbol+':'+session.startedAt;
+  const after=flowSaved?.key===key?flowSaved.endMs:0;
+  const frames=session.frames.filter(f=>f.endMs>after);
+  const statusChanged=flowSaved?.key!==key||flowSaved?.status!==session.status;
+  if(!frames.length&&!statusChanged)return;
+  flowSaving=(async()=>{
+    try{
+      const {symbol,exchange,market,volumeUnit,startedAt,status,reason}=session;
+      for(let i=0;i<Math.max(1,frames.length);i+=60){
+        const part=frames.slice(i,i+60);
+        await api('/api/extension/order-flow',{method:'POST',body:JSON.stringify({symbol,exchange,market,volumeUnit,startedAt,status,reason,frames:part}),signal:AbortSignal.timeout(8000)});
+        flowSaved={key,endMs:part.at(-1)?.endMs??after,status};
+      }
+      flowSaveError=null;
+    }catch{flowSaveError='История не сохранена: проверь настройки и доступность сервера.';}
+    finally{flowSaving=null;}
+  })();
+  return flowSaving;
+}
+async function poiApi(path='',method='GET',payload={}){
+  const cfg=await settings(),telegramUserId=String(cfg.telegramUserId??'');
+  return api('/api/extension/poi-watch'+path+(method==='GET'?'?'+new URLSearchParams({telegramUserId}):''),{
+    method,...(method==='GET'?{}:{body:JSON.stringify({...payload,telegramUserId})}),signal:AbortSignal.timeout(12000)
+  });
+}
+let poiArmed=null;
+async function rememberPoiArmed(value){
+  if(poiArmed!==value){poiArmed=value;await chrome.storage.local.set({poiArmed:value});}
+}
+async function activeLiveState(){
+  // Recover server state after popup/service-worker restart. If a previously
+  // armed watch is unreachable do not pretend a local manual session is running.
+  if(poiArmed===null){const saved=await chrome.storage.local.get('poiArmed');poiArmed=!!saved.poiArmed;}
+  try{
+    const {state}=await poiApi();
+    await rememberPoiArmed(!!state.watch);
+    if(poiArmed)return state;
+  }catch(e){if(poiArmed)throw e;}
+  return liveState();
+}
+function liveState(){
+  const state=footprintState();
+  if(state.flow)state.flow={...state.flow,frames:state.flow.frames.slice(-900)};
+  return {...state,flowSaveError};
+}
+setInterval(()=>{void persistFlow();},15000);
+
 async function getDomTree(tabId) {
   await chrome.debugger.attach({ tabId }, '1.3');
   try {
@@ -107,7 +160,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const tab=await activeTab();
         const url=new URL(tab.url);
         if (!['www.coinglass.com','coinglass.com'].includes(url.hostname) || url.protocol!=='https:' ||
-            !/^\/footprint\/?$/.test(url.pathname)) {sendResponse({ok:true,context:{}});break;}
+            !/^\/footprint(?:\/[A-Za-z0-9-]+)?\/?$/.test(url.pathname)) {sendResponse({ok:true,context:{}});break;}
         const [result]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>{
           const label=document.querySelector('.TopBar_pairLab__9jlwV')?.textContent?.trim().toUpperCase()??'';
           const symbol=label.match(/^([A-Z0-9]{2,20})\s*\/?\s*USDT(?:\.P|\s+PERP)?$/)?.[1];
@@ -120,16 +173,37 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }});
         sendResponse({ok:true,context:result?.result??{}});break;
       }
-      case 'LIVE_FOOTPRINT_START':
-        startFootprint(message.symbol,message.intervalMin);sendResponse({ok:true,state:footprintState()});break;
-      case 'LIVE_FOOTPRINT_STOP':
-        stopFootprint();sendResponse({ok:true,state:footprintState()});break;
-      case 'LIVE_FOOTPRINT_STATE': sendResponse({ok:true,state:footprintState()});break;
+      case 'LIVE_POI_ARM': {
+        stopFootprint();await persistFlow();
+        const {state}=await poiApi('','PUT',{symbol:message.symbol,intervalMin:message.intervalMin,approachAtr:message.approachAtr});
+        await rememberPoiArmed(!!state.watch);sendResponse({ok:true,state});break;
+      }
+      case 'LIVE_FOOTPRINT_START': {
+        const active=await activeLiveState();
+        if(active.watch)throw new Error('Сначала останови ожидание POI (кнопка «Стоп»).');
+        await persistFlow();startFootprint(message.symbol,message.intervalMin);sendResponse({ok:true,state:liveState()});break;
+      }
+      case 'LIVE_FOOTPRINT_STOP': {
+        stopFootprint();await persistFlow();const active=await activeLiveState();
+        if(active.watch){await poiApi('/stop','POST');await rememberPoiArmed(false);}
+        sendResponse({ok:true,state:liveState()});break;
+      }
+      case 'LIVE_FOOTPRINT_STATE': sendResponse({ok:true,state:await activeLiveState()});break;
+      case 'LIVE_ORDER_FLOW_HISTORY': {
+        const q=new URLSearchParams({symbol:message.symbol});
+        sendResponse({ok:true,data:await api('/api/extension/order-flow?'+q)});break;
+      }
+      case 'LIVE_ORDER_FLOW_SAVE': {
+        const active=await activeLiveState();
+        if(active.watch){const {error}=await poiApi('/save','POST');sendResponse({ok:true,error});break;}
+        await persistFlow();sendResponse({ok:true,error:flowSaveError});break;
+      }
       case 'LIVE_FOOTPRINT_SAVE': {
-        const current=footprintState().snapshot;
+        const current=(await activeLiveState()).snapshot;
         if(!current || current.symbol!==message.symbol || current.intervalMin!==message.intervalMin)
           throw new Error('Для этой пары и таймфрейма ещё нет сделок. Запусти сбор.');
         const data=await api('/api/extension/footprint',{method:'PUT',body:JSON.stringify(current)});
+        await persistFlow();
         sendResponse({ok:true,data});break;
       }
       case 'LIVE_FOOTPRINT_CACHE':

@@ -1,3 +1,4 @@
+import {renderFlow,initFlowView,flowStatus} from './flowView.mjs';
 const $=id=>document.getElementById(id);
 const send=(type,extra={})=>chrome.runtime.sendMessage({type,...extra}).then(reply=>{
   if(!reply?.ok)throw new Error(reply?.error??'Нет ответа от расширения.');
@@ -43,9 +44,20 @@ async function tick(){
   try {
     const {state}=await send('LIVE_FOOTPRINT_STATE');
     if(display!=='stream')return;
-    if(state.symbol===spec().symbol&&state.intervalMin===spec().intervalMin)render(state.snapshot);
+    if(state.watch){
+      if($('livePair').value!==state.symbol)$('livePair').value=state.symbol;
+      $('liveInterval').value=String(state.intervalMin);
+      $('poiAtr').value=String(state.watch.approachAtr);
+    }
+    const w=state.watch,z=w?.near?.zone;
+    $('poiDetails').textContent=w?[w.price?'Цена '+nf.format(w.price):'Цена пока неизвестна',
+      z?z.timeframe+' · '+nf.format(z.low)+'–'+nf.format(z.high)+' · расстояние '+nf.format(w.near.distance):'Ключевые зоны: '+w.zoneCount,
+      w.coverage.map(x=>x.timeframe+': '+(x.available?x.zones:'нет данных')).join(' / '),
+      (w.phase==='COLLECTING'?'Поток: '+w.streamStatus:''),
+      w.notification==='FAILED'?'Уведомление не подтверждено':w.notification==='SENT'?'Уведомление отправлено':'',w.error??''].filter(Boolean).join(' · '):'';
+    if(state.symbol===spec().symbol&&state.intervalMin===spec().intervalMin){render(state.snapshot);renderFlow(state.flow);flowStatus(state);}
     const msg={LIVE:state.snapshot?'Сбор идёт · объём в базовой монете':'Сбор идёт · ждём сделки',
-      CONNECTING:'Подключаюсь к публичному потоку…',STOPPED:'Сбор остановлен. Нажми «Начать сбор» для нового сеанса.'};
+      ARMED:'Ожидание POI · только проверка цены каждые 30 сек',WAITING_DATA:'Ожидаем свежие данные и подтверждённые POI',COLLECTING:'POI рядом · запущен детальный поток',PAUSED:'Нет свежей цены · поток остановлен',COOLDOWN:'Лимит сбора достигнут; ждём выхода из зоны',CONNECTING:'Подключаюсь к публичному потоку…',STOPPED:'Сбор остановлен. Нажми «Начать сбор» для нового сеанса.'};
     status(msg[state.status]??'Нажми «Начать сбор».');
   }catch(e){status(e.message);}finally{tickBusy=false;}
 }
@@ -53,6 +65,7 @@ function action(id,fn){
   const button=$(id);
   button.addEventListener('click',async()=>{button.disabled=true;try{await fn();}catch(e){status(e.message);}finally{button.disabled=false;}});
 }
+action('poiArm',async()=>{await send('LIVE_POI_ARM',{...spec(),approachAtr:Number($('poiAtr').value)});display='stream';render(null);await tick();});
 action('liveStart',async()=>{await send('LIVE_FOOTPRINT_START',spec());display='stream';render(null);await tick();});
 action('liveStop',async()=>{await send('LIVE_FOOTPRINT_STOP');display='stream';await tick();});
 action('liveAnalyze',async()=>{
@@ -79,5 +92,6 @@ document.querySelector('[data-tab="live"]').addEventListener('click',async()=>{
   }catch{/* Ручной ввод доступен независимо от сайта. */}
   await tick();
 });
+initFlowView(send,spec);
 setInterval(tick,1200);
 void refreshLink();

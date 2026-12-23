@@ -129,8 +129,9 @@ export function buildSignalChartHtml({ symbol, source, timeframe, period, posted
   return { html, width: WIDTH, height };
 }
 
-export async function renderSignalChartPng(data) {
-  const { html, width, height } = buildSignalChartHtml(data);
+export async function renderChartHtmlPng({html,width,height}) {
+  if(typeof html!=='string'||html.length>5_000_000||!Number.isInteger(width)||!Number.isInteger(height)||width<100||height<100||width+height>10000)
+    throw new RangeError('Invalid chart render dimensions');
   const dir = await mkdtemp(path.join(tmpdir(), 'signal-chart-'));
   try {
     const input = path.join(dir, 'chart.html');
@@ -149,3 +150,6 @@ export async function renderSignalChartPng(data) {
     await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => {});
   }
 }
+
+/** Existing signal chart uses the same local-only HTML screenshot renderer. */
+export async function renderSignalChartPng(data) { return renderChartHtmlPng(buildSignalChartHtml(data)); }

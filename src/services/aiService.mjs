@@ -71,11 +71,7 @@ export class AIService {
    * @returns {Promise<{ choices?: unknown[], error?: unknown }>}
    */
   async chatWithModelFallback(opts, onStatusUpdate) {
-<<<<<<< HEAD
-    const { messages, max_tokens, response_format, signal } = opts;
-=======
     const { messages, max_tokens=512, temperature=0.7, response_format, signal, operation='chat' } = opts;
->>>>>>> 22ee3168b9a5a5fb983f73b05fc1f3fcdc2660f0
     const {body}=await routeOpenRouter({
       route:'chat', operation, apiUrl:this.apiUrl, apiKey:this.apiKey, models:this.models ?? await getOpenRouterFreeModels(),
       signal, onStatusUpdate,
@@ -439,6 +435,9 @@ ${newsBlock}
     if (isSignalAnalysis) {
       prompt += `\nCEX timeframes: ${JSON.stringify(input.technical_analysis_timeframes || {}, null, 2)}\nBybit completeness and public data: ${JSON.stringify(input.cex_analysis || {}, null, 2)}\nBTC correlation context: ${JSON.stringify(input.btcCorrelation || null, null, 2)}\n`;
       prompt += '\nBTC correlation rules: HIGH (pearson >= 0.70) means BTC is a major market factor and should be checked against the token direction; MEDIUM (0.40 <= pearson < 0.70) means BTC is one factor among several; LOW (pearson < 0.40) means BTC must not determine the token direction, but BTC regime, volatility, momentum and market stress remain context. Beta is statistical sensitivity, not a forecast and must never be converted directly into a trading signal.\n';
+      if(input.orderFlowContext){
+        prompt += '\nНаблюдаемые признаки публичного потока Bybit linear, отдельные от spot. Это аналитическая эвристика, а не доказанная причина или торговый сигнал. Данные могут быть неполными: '+JSON.stringify(input.orderFlowContext)+'\n';
+      }
       if (input.behaviorPatterns !== undefined) {
         prompt += '\nИсторические гипотезы о поведении (не метрики рынка): ' +
           JSON.stringify(input.behaviorPatterns) +

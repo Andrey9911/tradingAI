@@ -73,7 +73,7 @@ test('публичная подписка Bybit: без ключа, без вт�
     startFootprint('BTCUSDT',5);
     const socket=sockets[0];assert.equal(socket.url,'wss://stream.bybit.com/v5/public/linear');
     socket.readyState=1;socket.onopen();
-    assert.deepEqual(socket.sent,[{op:'subscribe',args:['publicTrade.BTCUSDT']}]);
+    assert.deepEqual(socket.sent,[{op:'subscribe',args:['publicTrade.BTCUSDT','orderbook.50.BTCUSDT']}]);
     socket.message({op:'subscribe',success:true});
     const t=trade('same','Buy',100,1,Date.now());
     socket.message({topic:'publicTrade.BTCUSDT',data:[t,t]});

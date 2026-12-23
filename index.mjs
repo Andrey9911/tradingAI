@@ -3,6 +3,8 @@ import { webhookCallback } from 'grammy';
 import { createBot } from './src/bot.mjs';
 import { createTelegramAuthMiniAppRouter } from './src/composers/telegramAuthMiniApp.mjs';
 import { createExtensionApiRouter } from './src/composers/extensionApi.mjs';
+import { createPoiFlowMonitor } from './src/services/poiFlowMonitor.mjs';
+import {createOrderFlowTelegramNotifier} from './src/services/orderFlowTelegram.mjs';
 import { startResearchWorker } from './src/services/researchPipelineService.mjs';
 import { TelegramClientManager } from './src/services/TelegramClientManager.mjs';
 import {
@@ -26,7 +28,9 @@ if (!TOKEN) {
 }
 
 // Создаем бота и приложение
-const bot = createBot(TOKEN);
+const flowTelegram=createOrderFlowTelegramNotifier({getApi:()=>bot.api});
+const poiMonitor=createPoiFlowMonitor({notify:flowTelegram.notifyApproach,notifyEvents:flowTelegram.notifyEvents});
+const bot = createBot(TOKEN,{poiMonitor,sendFlowReport:flowTelegram.sendReport});
 try {
   const connected = await TelegramClientManager.initializePersistent();
   console.log(connected
@@ -44,7 +48,7 @@ startResearchWorker({
 
 app.use(express.json({ limit: '8mb' }));
 app.use(createTelegramAuthMiniAppRouter());
-app.use(createExtensionApiRouter(bot));
+app.use(createExtensionApiRouter(bot,{poiMonitor}));
 
 // Логика запуска в зависимости от наличия WEBHOOK_URL
 if (WEBHOOK_URL) {
@@ -85,6 +89,7 @@ const shutdown = async signal => {
   console.log(`${signal}: stopping Telegram workers...`);
   stopTelegramSignalWorker();
   stopBybitPositionMonitor();
+  await poiMonitor.stop();
   await TelegramClientManager.shutdownPersistent();
   bot.stop();
 };
