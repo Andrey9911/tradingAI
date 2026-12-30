@@ -21,7 +21,17 @@ export function createPoiFlowMonitor({notify,notifyEvents=null,eventGateFactory=
   let watch=null,timer=null,job=null,generation=0,lastSpec=null;
   let saved=null,saving=null,eventJob=null;
   async function persist(){
-    if(saving)return saving;
+    // Shared ownership centrally serializes physical-session writes. The
+    // stopped owner can still await its final batch without stopping partners.
+    if(stream.persist){
+      await stream.persist();
+      if(watch)watch.saveError=stream.state().saveError??null;
+      return;
+    }
+    // A caller asking to persist while another write is in flight may have
+    // observed newer frames or a terminal disconnect. Re-read after that write.
+    if(saving){await saving;return persist();}
+
     const flow=stream.state().flow;
     if(!flow?.frames?.length)return;
     const key=flow.symbol+':'+flow.startedAt;

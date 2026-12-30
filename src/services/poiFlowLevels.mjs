@@ -42,7 +42,7 @@ export function findPoiZones(candles,{name,ms}){
   return {atr,zones};
 }
 /** Public Bybit linear snapshots, no private key. Always check retCode/symbol/time. */
-export function createPoiMarketData({fetchImpl=fetch,now=Date.now,baseUrl='https://api.bybit.com'}={}){
+export function createPoiMarketData({fetchImpl=fetch,now=Date.now,baseUrl='https://api.bybit.com',timeframes=POI_TIMEFRAMES,require4hAtr=true}={}){
   async function get(path,params){
     const res=await fetchImpl(baseUrl+path+'?'+new URLSearchParams({category:'linear',...params}),{signal:AbortSignal.timeout(8000)});
     if(!res.ok)throw new Error('Bybit HTTP '+res.status);
@@ -54,15 +54,16 @@ export function createPoiMarketData({fetchImpl=fetch,now=Date.now,baseUrl='https
   return {
     async price(symbol){const p=await get('/v5/market/tickers',{symbol});const row=p.result.list.find(x=>x.symbol===symbol);const price=Number(row?.lastPrice);if(!finitePositive(price))throw new Error('Missing ticker');return {price,priceAt:p.time};},
     async levels(symbol){
-      const results=await Promise.allSettled(POI_TIMEFRAMES.map(async tf=>{
+      const results=await Promise.allSettled(timeframes.map(async tf=>{
         const p=await get('/v5/market/kline',{symbol,interval:tf.interval,limit:'200'});
         if(p.result.symbol!==symbol)throw new Error('Wrong symbol');
         const candles=closedCandles(p.result.list,tf.ms,Math.min(p.time,now()));
         return {...tf,...findPoiZones(candles,tf)};
       }));
-      const levels=results.map((r,i)=>r.status==='fulfilled'?r.value:{...POI_TIMEFRAMES[i],atr:null,zones:[]});
-      if(!levels[0].atr)throw new Error('No fresh 4H ATR');
-      return {atr:levels[0].atr,zones:levels.flatMap(x=>x.zones),coverage:levels.map(x=>({timeframe:x.name,available:!!x.atr,zones:x.zones.length}))};
+      const levels=results.map((r,i)=>r.status==='fulfilled'?r.value:{...timeframes[i],atr:null,zones:[]});
+      const atr=levels.find(x=>x.interval==='240')?.atr;
+      if(require4hAtr&&!atr)throw new Error('No fresh 4H ATR');
+      return {atr:atr??null,zones:levels.flatMap(x=>x.zones),coverage:levels.map(x=>({timeframe:x.name,available:!!x.atr,zones:x.zones.length}))};
     }
   };
 }

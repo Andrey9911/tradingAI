@@ -6,7 +6,7 @@ export const FLOW_EVENT_LABELS=Object.freeze({
   DOMINANCE_SHIFT_TO_SELL:'Доминирование продавцов',DOMINANCE_SHIFT_TO_BUY:'Доминирование покупателей',
   LIQUIDITY_REFILL:'Признаки пополнения',LIQUIDITY_REMOVAL:'Признаки снятия',LIQUIDITY_CONSUMPTION:'Признаки исполнения',
   LOW_MARKET_ACTIVITY:'Слабая активность',BUY_PRESSURE_ACCELERATION:'Ускорение покупок',SELL_PRESSURE_ACCELERATION:'Ускорение продаж',
-  PRICE_DELTA_DIVERGENCE:'Расхождение цены и дельты',STACKED_IMBALANCE:'Стековый дисбаланс',UNKNOWN:'Причина не установлена'
+  PRICE_DELTA_DIVERGENCE:'Расхождение цены и дельты',PRICE_IMPACT_ANOMALY:'Необычная реакция цены',FAILED_BREAKOUT:'Неудачный пробой',STACKED_IMBALANCE:'Стековый дисбаланс',UNKNOWN:'Причина не установлена'
 });
 export const FLOW_EVENT_STATUS=Object.freeze({OBSERVED:'наблюдается',FORMING:'формируется',INVALIDATED:'опровергнуто',INSUFFICIENT_DATA:'недостаточно данных'});
 

@@ -88,7 +88,7 @@ export function createFlowCollector({symbol,startedAt,config={}}){
       while(consumed<pending.length&&pending[consumed].time<start){
         const e=pending[consumed++];
         if(e.type!=='trade')applyBook(e);
-        if(e.type==='trade')anchor=e.price;
+        if(e.type==='trade'&&!e.special)anchor=e.price;
       }
       const previousBook=book(),previousBookTime=bookTime;
       const levels=new Map();let buy=0,sell=0,specialVolume=0,trades=0,open=null,high=null,low=null,close=null,reset=false,overflow=false;

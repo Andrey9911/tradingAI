@@ -5,6 +5,8 @@ import { createTelegramAuthMiniAppRouter } from './src/composers/telegramAuthMin
 import { createExtensionApiRouter } from './src/composers/extensionApi.mjs';
 import { createPoiFlowMonitor } from './src/services/poiFlowMonitor.mjs';
 import {createOrderFlowTelegramNotifier} from './src/services/orderFlowTelegram.mjs';
+import {createSharedFlowPool} from './src/services/newsOrderFlow/flowPool.mjs';
+import {createNewsRuntime} from './src/services/newsOrderFlow/newsRuntime.mjs';
 import { startResearchWorker } from './src/services/researchPipelineService.mjs';
 import { TelegramClientManager } from './src/services/TelegramClientManager.mjs';
 import {
@@ -29,8 +31,16 @@ if (!TOKEN) {
 
 // Создаем бота и приложение
 const flowTelegram=createOrderFlowTelegramNotifier({getApi:()=>bot.api});
-const poiMonitor=createPoiFlowMonitor({notify:flowTelegram.notifyApproach,notifyEvents:flowTelegram.notifyEvents});
+// Opt-in only. Existing standalone POI behavior is untouched when disabled.
+const newsEnabled=process.env.NEWS_ORDER_FLOW_ENABLED==='true';
+const newsOwnerId=Number(process.env.OWNER_ID);
+const sharedFlowPool=newsEnabled&&Number.isSafeInteger(newsOwnerId)&&newsOwnerId>0?createSharedFlowPool():null;
+const poiMonitor=createPoiFlowMonitor({notify:flowTelegram.notifyApproach,notifyEvents:flowTelegram.notifyEvents,
+  ...(sharedFlowPool?{stream:sharedFlowPool.forOwner('poi')}:{})});
 const bot = createBot(TOKEN,{poiMonitor,sendFlowReport:flowTelegram.sendReport});
+const newsRuntime=sharedFlowPool?createNewsRuntime({pool:sharedFlowPool,getApi:()=>bot.api,ownerId:newsOwnerId,
+  log:line=>console.log('[NewsOrderFlow]',line)}):null;
+if(newsEnabled&&!newsRuntime)console.warn('[NewsOrderFlow] OWNER_ID is invalid; both automatic news modes remain disabled.');
 try {
   const connected = await TelegramClientManager.initializePersistent();
   console.log(connected
@@ -42,22 +52,26 @@ try {
 setResearchTelegramChannels(await listWatchedChannels());
 startTelegramSignalWorker();
 const app = express();
-startResearchWorker({
-  onStatusUpdate: async (line) => console.log(line),
-});
+let researchTimer=null;
+if(newsRuntime){
+  // The opt-in event engine replaces the legacy automatic history/AI research worker, not manual research tools.
+  // Do not run both background workers and inadvertently transmit selected Telegram posts to an AI model.
+  void newsRuntime.start().catch(()=>console.warn('[NewsOrderFlow] startup failed; check local cursor/state and Telegram session.'));
+}else if(!newsEnabled)researchTimer=startResearchWorker({onStatusUpdate: async line=>console.log(line)});
 
 app.use(express.json({ limit: '8mb' }));
 app.use(createTelegramAuthMiniAppRouter());
 app.use(createExtensionApiRouter(bot,{poiMonitor}));
 
 // Логика запуска в зависимости от наличия WEBHOOK_URL
+let server;
 if (WEBHOOK_URL) {
   // --- РЕЖИМ ВЕБХУКОВ ---
   
   // Используем встроенный в grammy адаптер для express
   app.use('/webhook', webhookCallback(bot, 'express'));
 
-  app.listen(PORT, async () => {
+  server=app.listen(PORT, async () => {
     console.log(`Сервер запущен на порту ${PORT}`);
     try {
       // Устанавливаем вебхук в Telegram
@@ -73,7 +87,7 @@ if (WEBHOOK_URL) {
   
   // Опционально: запускаем сервер просто чтобы занять порт 
   // (полезно, если вы хоститесь на сервисах вроде Render/Heroku)
-  app.listen(PORT, () => {
+  server=app.listen(PORT, () => {
     console.log(`Сервер (Express) запущен на порту ${PORT}`);
   });
 
@@ -85,14 +99,24 @@ if (WEBHOOK_URL) {
     }
   });
 
+}
+
+let shuttingDown=false;
 const shutdown = async signal => {
+  if(shuttingDown)return;shuttingDown=true;
   console.log(`${signal}: stopping Telegram workers...`);
   stopTelegramSignalWorker();
   stopBybitPositionMonitor();
-  await poiMonitor.stop();
-  await TelegramClientManager.shutdownPersistent();
-  bot.stop();
+  if(researchTimer)clearInterval(researchTimer);
+  server?.close();
+  // Start all independent shutdown operations even when an adapter fails.
+  // newsRuntime.stop first detaches its local event handlers; terminal MTProto closure prevents queued reconnects.
+  const results=await Promise.allSettled([
+    newsRuntime?.stop(),poiMonitor.stop(),TelegramClientManager.shutdownPersistent({terminal:true}),
+    WEBHOOK_URL?Promise.resolve():Promise.resolve().then(()=>bot.stop()),
+  ]);
+  if(results.some(r=>r.status==='rejected'))console.warn('Shutdown incomplete');
 };
-process.once('SIGINT', () => void shutdown('SIGINT'));
-process.once('SIGTERM', () => void shutdown('SIGTERM'));
-}
+const handleShutdown=signal=>void shutdown(signal).catch(()=>console.warn('Shutdown incomplete'));
+process.once('SIGINT', () => handleShutdown('SIGINT'));
+process.once('SIGTERM', () => handleShutdown('SIGTERM'));

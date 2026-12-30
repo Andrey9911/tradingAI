@@ -59,11 +59,12 @@ export function analyzeAt(frames,{windowSec=defaults.windowSec,config={},end=fra
   if(!FLOW_WINDOWS.includes(windowSec))throw new RangeError('Bad analysis window');
   const current=summarizeWindow(frames,windowSec,end);
   if(!current)return {summary:null,events:[]};
-  const prev=summarizeWindow(frames,windowSec,end-windowSec);
+  const previous=summarizeWindow(frames,windowSec,end-windowSec);
+  const prev=previous?.endMs===current.startMs?previous:null;
   const baseline=[];
   for(let i=1;i<=c.baselineWindows;i++){
     const b=summarizeWindow(frames,windowSec,end-windowSec*i);
-    if(!b)break;baseline.push(b);
+    if(!b||b.endMs!==(baseline.at(-1)?.startMs??current.startMs))break;baseline.push(b);
   }
   const summary={...current,buyAcceleration:prev?(current.buyVelocity-prev.buyVelocity)/windowSec:null,
     sellAcceleration:prev?(current.sellVelocity-prev.sellVelocity)/windowSec:null,deltaAcceleration:prev?(current.deltaVelocity-prev.deltaVelocity)/windowSec:null};
@@ -143,7 +144,7 @@ export function replayFrames(frames,options={}){
     if(!next.summary)continue;
     const last=output.at(-1);
     // Invalidate prior observed absorption if the next closed window breaks its level.
-    const prior=last?.events.filter(x=>x.event.endsWith('_ABSORPTION')&&x.status==='OBSERVED')??[];
+    const prior=last?.summary.endMs===next.summary.startMs?last.events.filter(x=>x.event.endsWith('_ABSORPTION')&&x.status==='OBSERVED'):[];
     for(const x of prior){
       const p=next.summary.priceEnd;if(p==null)continue;
       if(x.event==='BUY_ABSORPTION'?p>x.priceZone.high:p<x.priceZone.low){

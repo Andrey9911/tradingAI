@@ -1,7 +1,9 @@
 import { createFootprint, validSpec } from './aggregate.mjs';
 import {createFlowCollector,normalizeBybitMessage} from './orderFlow/collector.mjs';
+/** One independent physical stream. Legacy exports below keep the extension's single-session API. */
+export function createFootprintStream() {
 let run=null;
-export function stopFootprint() {
+function stopFootprint() {
   if(!run)return;
   run.connected=false;
   clearInterval(run.heartbeat);
@@ -11,11 +13,12 @@ export function stopFootprint() {
   run.flow?.invalidate('DISCONNECTED');
   if(run.socket.readyState<2) run.socket.close(1000);
 }
-export function startFootprint(symbol,intervalMin,{WebSocketImpl=globalThis.WebSocket}={}) {
+function startFootprint(symbol,intervalMin,{WebSocketImpl=globalThis.WebSocket,intervals=[intervalMin]}={}) {
   if(!validSpec(symbol,intervalMin)) throw new Error('Введи пару Bybit USDT, например BTCUSDT.');
+  if (!intervals.every(i=>validSpec(symbol,i))) throw new RangeError('Bad timeframe');
   stopFootprint();
   const socket=new WebSocketImpl('wss://stream.bybit.com/v5/public/linear');
-  const current=run={socket,book:null,flow:null,connected:false,symbol,intervalMin};
+  const current=run={socket,books:new Map(),intervals:new Set(intervals),flow:null,connected:false,symbol,intervalMin};
   const topic='publicTrade.'+symbol;
   socket.onopen=()=>{
     if(current!==run||socket.readyState!==1)return;
@@ -34,7 +37,7 @@ export function startFootprint(symbol,intervalMin,{WebSocketImpl=globalThis.WebS
     }
     if(m.op==='subscribe'){
       if(m.success!==true){if(!current.connected)stopFootprint();else current.flow?.invalidate('RESUBSCRIBE_FAILED');return;}
-      if(!current.connected){current.book=createFootprint(symbol,intervalMin,Date.now());current.connected=true;clearTimeout(current.connectTimeout);}
+      if(!current.connected){for(const i of current.intervals)current.books.set(i,createFootprint(symbol,i,Date.now()));current.connected=true;clearTimeout(current.connectTimeout);}
       current.resyncPending=false;
     }
     if(m.op==='unsubscribe'&&current.resyncPending){
@@ -43,7 +46,7 @@ export function startFootprint(symbol,intervalMin,{WebSocketImpl=globalThis.WebS
 
     }
     if(m.topic===topic && Array.isArray(m.data) && current.connected)
-      for(const row of m.data) current.book.add(row);
+      for(const row of m.data) for(const book of current.books.values()) book.add(row);
   };
   socket.onclose=()=>{current.connected=false;clearInterval(current.heartbeat);clearTimeout(current.expiry);clearTimeout(current.connectTimeout);clearInterval(current.flowTimer);current.flow?.invalidate('DISCONNECTED');};
   socket.onerror=()=>{if(current===run)stopFootprint();};
@@ -62,7 +65,24 @@ export function startFootprint(symbol,intervalMin,{WebSocketImpl=globalThis.WebS
   current.connectTimeout=setTimeout(()=>{if(run===current&&!current.connected)stopFootprint();},15000);
   current.expiry=setTimeout(()=>{if(run===current)stopFootprint();},15*60*1000);
 }
-export function footprintState() {
-  return {symbol:run?.symbol,intervalMin:run?.intervalMin, status:!run?'IDLE':run.connected?'LIVE':run.socket.readyState<2?'CONNECTING':'STOPPED',
-    snapshot:run?.book?.snapshot(run.connected)??null,flow:run?.flow?.state()??null};
+/** Add a view without another socket or reusing observations from before it opened. */
+function addInterval(intervalMin) {
+  if(!run||!validSpec(run.symbol,intervalMin)) throw new RangeError('Bad timeframe');
+  if(run.intervals.has(intervalMin))return;
+  run.intervals.add(intervalMin);
+  if(run.connected)run.books.set(intervalMin,createFootprint(run.symbol,intervalMin,Date.now()));
 }
+function removeInterval(intervalMin) {
+  run?.intervals.delete(intervalMin);run?.books.delete(intervalMin);
+}
+function footprintState(intervalMin=run?.intervalMin) {
+  return {symbol:run?.symbol,intervalMin, status:!run?'IDLE':run.connected?'LIVE':run.socket.readyState<2?'CONNECTING':'STOPPED',
+    snapshot:run?.books.get(intervalMin)?.snapshot(run.connected)??null,flow:run?.flow?.state()??null};
+}
+return {start:startFootprint,stop:stopFootprint,state:footprintState,addInterval,removeInterval};
+}
+
+const legacy=createFootprintStream();
+export const startFootprint=legacy.start;
+export const stopFootprint=legacy.stop;
+export const footprintState=legacy.state;

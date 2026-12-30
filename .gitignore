@@ -12,3 +12,8 @@
 /data/extension-footprint.tsv*
 
 /data/extension-order-flow.json*
+
+/data/news-telegram-ingestion.json*
+/data/news-event-admission.json*
+
+/data/news-reaction-history.json*

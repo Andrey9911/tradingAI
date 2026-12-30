@@ -47,6 +47,7 @@ export class TelegramClientManager {
   static persistentClient = null;
   static persistentInitPromise = null;
   static persistentQueue = Promise.resolve();
+  static persistentClosing = false;
 
   static sessionFilePath() {
     return SESSION_FILE;
@@ -96,7 +97,9 @@ export class TelegramClientManager {
 
   static async runWithSession(sessionString, actionCallback, { apiId, apiHash } = readApiConfig()) {
     if (typeof actionCallback !== 'function') throw new TypeError('actionCallback must be a function');
+    if (TelegramClientManager.persistentClosing) throw new Error('Telegram client is shutting down');
     await TelegramClientManager.waitBeforeConnect();
+    if (TelegramClientManager.persistentClosing) throw new Error('Telegram client is shutting down');
     const client = new TelegramClient(
       new StringSession(sessionString || ''),
       apiId,
@@ -116,6 +119,7 @@ export class TelegramClientManager {
   }
 
   static async ensurePersistentClient() {
+    if (TelegramClientManager.persistentClosing) throw new Error('Telegram client is shutting down');
     if (TelegramClientManager.isPersistentConnected()) {
       return TelegramClientManager.persistentClient;
     }
@@ -130,19 +134,21 @@ export class TelegramClientManager {
       const { apiId, apiHash } = readApiConfig();
       const session = await TelegramClientManager.readSessionString();
       await TelegramClientManager.waitBeforeConnect();
+      if (TelegramClientManager.persistentClosing) throw new Error('Telegram client is shutting down');
       const client = new TelegramClient(
         new StringSession(session),
         apiId,
         apiHash,
         { connectionRetries: 5 },
       );
-      await client.connect();
-      if (!(await client.checkAuthorization())) {
-        await safeDisconnect(client);
-        throw new Error('Telegram MTProto session is not authorized.');
-      }
-      TelegramClientManager.persistentClient = client;
-      return client;
+      try {
+        await client.connect();
+        if (TelegramClientManager.persistentClosing) throw new Error('Telegram client is shutting down');
+        if (!(await client.checkAuthorization())) throw new Error('Telegram MTProto session is not authorized.');
+        if (TelegramClientManager.persistentClosing) throw new Error('Telegram client is shutting down');
+        TelegramClientManager.persistentClient = client;
+        return client;
+      } catch (error) {await safeDisconnect(client);throw error;}
     })().finally(() => {
       TelegramClientManager.persistentInitPromise = null;
     });
@@ -152,6 +158,7 @@ export class TelegramClientManager {
 
   /** Warms the shared MTProto connection without exposing the client instance. */
   static async initializePersistent() {
+    if (TelegramClientManager.persistentClosing) return false;
     if (!(await TelegramClientManager.hasSessionFile())) return false;
     await TelegramClientManager.ensurePersistentClient();
     return true;
@@ -165,7 +172,9 @@ export class TelegramClientManager {
     if (typeof actionCallback !== 'function') throw new TypeError('actionCallback must be a function');
 
     const execute = async () => {
+      if (TelegramClientManager.persistentClosing) throw new Error('Telegram client is shutting down');
       const client = await TelegramClientManager.ensurePersistentClient();
+      if (TelegramClientManager.persistentClosing) throw new Error('Telegram client is shutting down');
       try {
         return await actionCallback(client);
       } catch (error) {
@@ -176,6 +185,7 @@ export class TelegramClientManager {
           console.warn(`Telegram MTProto FloodWait: ${seconds}s`);
           if (retryFloodWait && seconds <= maxSeconds) {
             await sleep((seconds + 1) * 1000);
+            if (TelegramClientManager.persistentClosing) throw new Error('Telegram client is shutting down');
             return actionCallback(client);
           }
         }
@@ -194,7 +204,9 @@ export class TelegramClientManager {
     return operation;
   }
 
-  static async shutdownPersistent() {
+  static async shutdownPersistent({terminal=false}={}) {
+    // Session replacement remains reversible; a process shutdown must reject queued and future connection attempts.
+    if (terminal) TelegramClientManager.persistentClosing=true;
     let client = TelegramClientManager.persistentClient;
     if (!client && TelegramClientManager.persistentInitPromise) {
       try {

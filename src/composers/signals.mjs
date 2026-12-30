@@ -245,13 +245,26 @@ const bybitCcxtExchange = new ccxt.bybit({
  * @param {number} limit - Количество свечей
  * @returns {Promise<Object>} Данные технического анализа или объект ошибки
  */
-export async function getTechnicalAnalysis(ticker, timeframe = '4h', limit = 200) {
+/** Last contiguous run of fully closed UTC bars for the new background analysis. */
+export function closedNewsTaCandles(rows,span,now=Date.now()){
+  const end=Math.floor(now/span)*span,byTime=new Map(),conflicts=new Set();
+  for(const row of rows){const [t,o,h,l,c,v]=row??[];if(!Number.isSafeInteger(t)||t%span!==0||t+span>end||![o,h,l,c,v].every(Number.isFinite)||l<=0||l>Math.min(o,c)||h<Math.max(o,c)||v<0)continue;
+    if(byTime.has(t)&&JSON.stringify(byTime.get(t))!==JSON.stringify(row))conflicts.add(t);byTime.set(t,row);}
+  const result=[];for(let t=end-span;byTime.has(t)&&!conflicts.has(t);t-=span)result.unshift(byTime.get(t));return result;
+}
+
+export async function getTechnicalAnalysis(ticker, timeframe = '4h', limit = 200, {closedOnly=false} = {}) {
   try {
     const exchange = bybitCcxtExchange;
     const baseTicker = ticker.toUpperCase().replace(/USDT$/, '');
     const symbol = `${baseTicker}/USDT`;
 
-    const ohlcv = await exchange.fetchOHLCV(symbol, timeframe, undefined, limit);
+    let ohlcv = await exchange.fetchOHLCV(symbol, timeframe, undefined, limit);
+    if(closedOnly&&Array.isArray(ohlcv)){
+      const span={'1h':3600000,'4h':14400000,'1d':86400000}[timeframe];
+      if(!span)return {error:'Unsupported closed timeframe'};
+      ohlcv=closedNewsTaCandles(ohlcv,span);
+    }
 
     if (!ohlcv || ohlcv.length === 0) {
       return { error: 'Нет данных OHLCV' };
@@ -263,7 +276,8 @@ export async function getTechnicalAnalysis(ticker, timeframe = '4h', limit = 200
     const currentPrice = closes[closes.length - 1];
 
     const rsiResult = RSI.calculate({ values: closes, period: 14 });
-    const rsi = rsiResult.length > 0 ? rsiResult[rsiResult.length - 1] : null;
+    const flat=closedOnly&&closes.length>=15&&closes.slice(-15).every(x=>x===closes.at(-1));
+    const rsi = !flat&&rsiResult.length > 0 ? rsiResult[rsiResult.length - 1] : null;
 
     const ema20Result = EMA.calculate({ values: closes, period: 20 });
     const ema50Result = EMA.calculate({ values: closes, period: 50 });
@@ -285,7 +299,7 @@ export async function getTechnicalAnalysis(ticker, timeframe = '4h', limit = 200
 
     return {
       timeframe,
-      rsi: rsi ? parseFloat(rsi.toFixed(2)) : null,
+      rsi: (closedOnly ? Number.isFinite(rsi) : rsi) ? parseFloat(rsi.toFixed(2)) : null,
       trend,
       ema20: ema20 ? parseFloat(ema20.toFixed(4)) : null,
       ema50: ema50 ? parseFloat(ema50.toFixed(4)) : null,
@@ -717,11 +731,32 @@ function extractFeatureValue(val, fallback = 'UNKNOWN') {
   return String(val);
 }
 
-export async function runUserSignalAnalysis(ctx, ticker, description, direction = null, type_coin, { behaviorPatterns } = {}) {
-  const postedAt = signalChartTime(ctx);
+/** Bound a background Telegram report without slicing HTML tags/entities or sending extra messages. */
+export function compactNewsSignalReport(report,footer,limit=3500) {
+  const note='\n\nℹ️ Часть подробностей сокращена для одного уведомления.';
+  if(report.length+footer.length<=limit)return report+footer;
+  const room=limit-footer.length-note.length;const lines=[];let used=0;
+  for(const line of report.split('\n')) {const extra=line.length+(lines.length?1:0);if(used+extra>room)continue;lines.push(line);used+=extra;}
+  return lines.join('\n').trimEnd()+note+footer;
+}
+
+/** Presentation only: keep escaped model fields on a single line so compacting cannot leave an HTML tag open. */
+function oneLineNewsResult(value) {
+  if(typeof value==='string')return value.replace(/\s+/gu,' ').trim();
+  if(Array.isArray(value))return value.map(oneLineNewsResult);
+  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,oneLineNewsResult(v)]));
+  return value;
+}
+
+export async function runUserSignalAnalysis(ctx, ticker, description, direction = null, type_coin, { behaviorPatterns, newsAnalysis } = {}) {
+  const background = Boolean(newsAnalysis);
+  const signal = newsAnalysis?.signal;
+  const postedAt = background ? newsAnalysis.event.publishedAt : signalChartTime(ctx);
+  if (background && (direction != null || getAssetType(ticker) !== 'native')) throw new Error('NEWS_ANALYSIS_NATIVE_ONLY');
+  signal?.throwIfAborted();
   let keys;
   try {
-    keys = await new AuthService().getUserKeys(ctx.from.id);
+    keys = background ? {} : await new AuthService().getUserKeys(ctx.from.id);
     if (!keys) {
       await ctx.reply('❌ Вы не зарегистрированы. Используйте /register');
       return;
@@ -731,10 +766,11 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     return;
   }
 
-  const loading = await ctx.reply(`⏳ Начинаю анализ сигнала по тикеру/адресу: <b>${escapeHtml(ticker)}</b>...`, { parse_mode: 'HTML' });
+  const loading = background ? null : await ctx.reply(`⏳ Начинаю анализ сигнала по тикеру/адресу: <b>${escapeHtml(ticker)}</b>...`, { parse_mode: 'HTML' });
   let statusText = `🔍 <b>Анализирую сигнал по ${escapeHtml(ticker)}...</b>\n\n`;
 
   const updateStatus = async (newLine) => {
+    if (background) return;
     try {
       const lines = statusText.split('\n');
       lines.push(newLine);
@@ -749,9 +785,12 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
   };
 
   try {
-    const bybit = new BybitService(keys.apiKey, keys.apiSecret);
-    const ai = new AIService();
-    const telegramScraper = new TelegramScraperService();
+    const bybit = newsAnalysis?.bybit ?? new BybitService(keys.apiKey, keys.apiSecret);
+    const ai = newsAnalysis?.ai ?? new AIService();
+    const telegramScraper = background ? null : new TelegramScraperService();
+    const technical = newsAnalysis?.technical ?? getTechnicalAnalysis;
+    const liquidity = newsAnalysis?.liquidity ?? getLiquidityLine;
+    const correlation = newsAnalysis?.correlation ?? getBtcCorrelation;
     
     // Smart Input Resolver: detect if ticker is a contract address
     const isAddress = /^0x[a-fA-F0-9]{40}$/.test(ticker.trim()) || /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(ticker.trim());
@@ -779,13 +818,17 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
 
     // 1. Быстрый сбор метрик Bybit и Технического анализа (ПАРАЛЛЕЛЬНО)
     await updateStatus('📊 Запрашиваю рыночные данные и вычисляю технический анализ...');
-    const signalNewsPostsPromise = telegramScraper.fetchRecentKeywordPosts({ hours: 4, limit: 5 })
+    const signalNewsPostsPromise = background ? Promise.resolve([]) : telegramScraper.fetchRecentKeywordPosts({ hours: 4, limit: 5 })
       .catch(err => {
         console.error('Telegram signal news scraping failed:', err);
         return [];
       });
     const symbol = resolvedTicker.toUpperCase().endsWith('USDT') ? resolvedTicker.toUpperCase() : `${resolvedTicker.toUpperCase()}USDT`;
     const baseTicker = baseCoinFromSpotSymbol(symbol) || resolvedTicker;
+    signal?.throwIfAborted();
+    // All three spot ticker fields come from one snapshot in the background path.
+    const newsTicker = background ? bybit.getTicker(symbol, 'spot').catch(() => null) : null;
+    const tickerField = key => newsTicker.then(row => Number.isFinite(row?.[key]) ? row[key] : null);
     
     const [
       currentPrice,
@@ -805,31 +848,35 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       technicalAnalysis1h,
       technicalAnalysis1d
     ] = await Promise.all([
-      bybit.getCurrentPrice(symbol).catch(() => null),
-      bybit.getKlineHourlyData(symbol, 30).catch(() => ({ closes: [], volumeSpike: 0 })),
+      background ? tickerField('lastPrice') : bybit.getCurrentPrice(symbol).catch(() => null),
+      bybit.getKlineHourlyData(symbol, 30, {closedOnly:background}).catch(() => ({ closes: [], volumeSpike: background ? null : 0 })),
       bybit.getBidAskSpreadPct(symbol).catch(() => null),
-      bybit.get24hChange(symbol).catch(() => 0),
-      bybit.get24hVolume(symbol).catch(() => 0),
+      background ? tickerField('price24hPcnt') : bybit.get24hChange(symbol).catch(() => 0),
+      background ? tickerField('volume24h') : bybit.get24hVolume(symbol).catch(() => 0),
       bybit.getDerivativesContext(symbol).catch(() => ({ fundingRate: null, oiChangePct: null, lsRatio: null })),
-      getNewsSentiment(baseTicker).catch(() => null),
-      getTechnicalAnalysis(baseTicker, '4h').catch(() => ({ error: 'Не удалось рассчитать ТА' })),
-      getLiquidityLine(baseTicker).catch(() => null),
-      getBtcCorrelation(baseTicker, '1h', 100).catch(() => null),
+      background ? null : getNewsSentiment(baseTicker).catch(() => null),
+      technical(baseTicker, '4h', 200, {closedOnly:background}).catch(() => ({ error: 'Не удалось рассчитать ТА' })),
+      liquidity(baseTicker).catch(() => null),
+      correlation(baseTicker, '1h', 100).catch(() => null),
       bybit.getRecentTrades(symbol, 'spot', 100).catch(() => []),
       bybit.getFundingRateHistory(symbol, 20).catch(() => []),
-      bybit.getInstrumentInfo(symbol, 'spot').catch(() => null),
+      background ? newsAnalysis.spotInstrument : bybit.getInstrumentInfo(symbol, 'spot').catch(() => null),
       bybit.getInstrumentInfo(symbol, 'linear').catch(() => null),
-      getTechnicalAnalysis(baseTicker, '1h').catch(() => ({ error: 'TA unavailable' })),
-      getTechnicalAnalysis(baseTicker, '1d').catch(() => ({ error: 'TA unavailable' }))
+      technical(baseTicker, '1h', 200, {closedOnly:background}).catch(() => ({ error: 'TA unavailable' })),
+      technical(baseTicker, '1d', 200, {closedOnly:background}).catch(() => ({ error: 'TA unavailable' }))
     ]);
 
+    signal?.throwIfAborted();
+    if (background && (!spotInstrument || !Number.isFinite(currentPrice) || currentPrice <= 0)) throw new Error('NEWS_MARKET_UNAVAILABLE');
     const { closes, volumeSpike } = klineData || { closes: [], volumeSpike: 0 };
-    const rsi14 = computeRsi(closes, 14);
+    const rsi14 = background&&closes.length>=15&&closes.slice(-15).every(x=>x===closes.at(-1))?null:computeRsi(closes, 14);
     const taTimeframes = { '1h': technicalAnalysis1h, '4h': technicalAnalysis, '1d': technicalAnalysis1d };
     const completenessScore = Number(([
       Number.isFinite(currentPrice), closes.length >= 15, spreadPct != null,
       recentTrades.length > 0, deriv?.fundingRate != null || deriv?.oiChangePct != null,
     ].filter(Boolean).length / 5).toFixed(2));
+
+    if(background&&(closes.length<15||completenessScore<0.6))return {status:'MARKET_INSUFFICIENT'};
 
     // 2. DEX Token & Wallet Intelligence + DEX OHLCV TA
     let walletData = null;
@@ -859,7 +906,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     // 3. Aggregate data for AI
     await updateStatus('🤖 Формирую отчет с помощью нейросети...');
     
-    const orderFlowContext=analysisRoute==='CEX_ONLY'&&linearInstrument
+    const orderFlowContext=background ? await Promise.resolve().then(()=>newsAnalysis.getFlowContext?.(symbol)??null).catch(()=>null) : analysisRoute==='CEX_ONLY'&&linearInstrument
       ? await orderFlowStore.read(symbol).then(s=>compactFlowContext(s,symbol)).catch(()=>null):null;
     const aggregatedData = {
       ticker: resolvedTicker,
@@ -868,8 +915,8 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       description,
       market: {
         price: currentPrice || tokenData?.price,
-        change24h: change24h || tokenData?.priceChange24h,
-        volume24h: volume24h || tokenData?.volume24h,
+        change24h: background ? change24h : change24h || tokenData?.priceChange24h,
+        volume24h: background ? volume24h : volume24h || tokenData?.volume24h,
         rsi14,
         spreadPct,
         volumeSpike,
@@ -886,6 +933,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
         recentTrades,
         fundingHistory,
         completenessScore,
+        ...(background?{spotCandles:'closed-contiguous suffix only',derivatives:'linear; different market'}:{}),
       },
       btcCorrelation,
       dex_technical_analysis: dexTechnicalAnalysis,
@@ -913,16 +961,19 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       } : null
     };
 
-    const [aiResponse, signalNewsVerdict] = await Promise.all([
-      ai.evaluateDiscoveredToken(aggregatedData, updateStatus),
-      signalNewsPostsPromise.then(news => ai.analyzeSignalNews(Object.values(news), resolvedTicker)),
+    signal?.throwIfAborted();
+    let [aiResponse, signalNewsVerdict] = await Promise.all([
+      ai.evaluateDiscoveredToken(aggregatedData, updateStatus, newsAnalysis?.researchContext ?? [], {signal, strict: background}),
+      background ? null : signalNewsPostsPromise.then(news => ai.analyzeSignalNews(Object.values(news), resolvedTicker)),
     ]);
+    signal?.throwIfAborted();
+    if(background)aiResponse=oneLineNewsResult(aiResponse);
 
     const normalizedDirection = String(direction || '').trim().toLowerCase();
     const signalEntryPrice = Number(currentPrice ?? tokenData?.price);
     const sourceMessageId = ctx.message?.message_id ?? ctx.callbackQuery?.message?.message_id;
     if (
-      ['long', 'short'].includes(normalizedDirection)
+      !background && ['long', 'short'].includes(normalizedDirection)
       && Number.isFinite(signalEntryPrice)
       && ctx.chat?.id != null
       && sourceMessageId != null
@@ -1060,12 +1111,17 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     if (Array.isArray(aiResponse.dataLimitations) && aiResponse.dataLimitations.length) {
       report += `\n\nℹ️ <b>Ограничения данных</b>\n${aiResponse.dataLimitations.map(item => `• ${escapeHtml(item)}`).join('\n')}`;
     }
+    if (background) {
+      report = compactNewsSignalReport(report,`\n\n📰 <b>Новостное событие:</b> ${escapeHtml(newsAnalysis.event.priority)} · ${escapeHtml(newsAnalysis.event.verificationStatus)}. Реакция рынка не доказывает причинность.`);
+    }
     if (signalNewsVerdict) {
       report += `\n\n📰 <b>Новости (4ч):</b> ${escapeHtml(signalNewsVerdict.mainVerdict)}`;
     }
 
-    await ctx.api.deleteMessage(loading.chat.id, loading.message_id).catch(() => {});
+    signal?.throwIfAborted();
+    if (loading) await ctx.api.deleteMessage(loading.chat.id, loading.message_id).catch(() => {});
     const reportMessage = await ctx.reply(report, { parse_mode: 'HTML' });
+    if (background) return {status:'ANALYZED', verdict:aiResponse.verdict};
     try {
       const chartData = await loadSignalChartData({
         bybit, symbol, description, postedAt, liquidity: liquidityClusters, token: tokenData, gecko: geckoOhlcv,
@@ -1081,6 +1137,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     }
 
   } catch (err) {
+    if (background) return {status:signal?.aborted?'CANCELLED':'UNAVAILABLE'};
     console.error('runUserSignalAnalysis', err);
     await ctx.api.deleteMessage(loading.chat.id, loading.message_id).catch(() => {});
     await ctx.reply(`❌ Ошибка анализа: ${escapeHtml(err.message)}`, { parse_mode: 'HTML' });

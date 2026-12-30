@@ -766,7 +766,7 @@ export class BybitService {
   /**
    * Закрытия свечей 1h + Объемы для расчета Volume Spike
    */
-  async getKlineHourlyData(symbol, limit = 30) {
+  async getKlineHourlyData(symbol, limit = 30, {closedOnly=false}={}) {
     const resp = await this.client.getKline({
       category: 'spot',
       symbol,
@@ -779,7 +779,7 @@ export class BybitService {
     }
 
     const rows = resp.result.list;
-    const sorted = rows
+    let sorted = rows
       .map(row => ({ 
         t: Number(row[0]), 
         c: parseFloat(row[4]), // Close
@@ -788,6 +788,16 @@ export class BybitService {
       .filter(x => Number.isFinite(x.c) && Number.isFinite(x.v))
       .sort((a, b) => a.t - b.t);
 
+    if(closedOnly){
+      // Compare only contiguous final-hour observations; an incomplete or stale candle is not a low-volume hour.
+      const at=Number(resp.time),hour=3600000;
+      if(!Number.isSafeInteger(at)||at>Date.now()+5000||Date.now()-at>120000)return {closes:[],volumeSpike:null};
+      const end=Math.floor(at/hour)*hour;
+      const byTime=new Map();const conflicts=new Set();
+      for(const row of sorted){if(!Number.isSafeInteger(row.t)||row.t%hour!==0||row.t+hour>end||row.c<=0||row.v<0)continue;
+        const old=byTime.get(row.t);if(old&&(old.c!==row.c||old.v!==row.v))conflicts.add(row.t);byTime.set(row.t,row);}
+      sorted=[];for(let t=end-hour;byTime.has(t)&&!conflicts.has(t);t-=hour)sorted.unshift(byTime.get(t));
+    }
     const closes = sorted.map(x => x.c);
     const volumes = sorted.map(x => x.v);
 
