@@ -253,6 +253,20 @@ export class BybitService {
     return resp.result.list;
   }
 
+  /** Raw exact closed H1 candle for reconciliation of public executed volumes. */
+  async getCvdHourCandle(symbol, category, {startMs,endMs}) {
+    if (!['spot','linear'].includes(category) || !Number.isSafeInteger(startMs) ||
+        startMs % 3600000 !== 0 || endMs-startMs !== 3600000 || endMs > Date.now()) return null;
+    const resp = await this.client.getKline({category,symbol,interval:'60',start:startMs,end:endMs-1,limit:1});
+    const serverTime = Number(resp?.time);
+    if (resp?.retCode !== 0 || resp.result?.category !== category || resp.result?.symbol !== symbol ||
+        !Number.isSafeInteger(serverTime) || serverTime < endMs || serverTime > Date.now()+5000 || Date.now()-serverTime>120000) return null;
+    const rows = resp.result.list;
+    if (!Array.isArray(rows) || rows.length!==1 || !Array.isArray(rows[0]) || Number(rows[0][0])!==startMs) return null;
+    const row=rows[0];
+    return {startMs,endMs,open:row[1],close:row[4],volume:row[5]};
+  }
+
   /**
    * Свечи (от старых к новым).
    * @param {string} symbol

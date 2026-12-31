@@ -436,6 +436,10 @@ ${newsBlock}
     if (isSignalAnalysis) {
       prompt += `\nCEX timeframes: ${JSON.stringify(input.technical_analysis_timeframes || {}, null, 2)}\nBybit completeness and public data: ${JSON.stringify(input.cex_analysis || {}, null, 2)}\nBTC correlation context: ${JSON.stringify(input.btcCorrelation || null, null, 2)}\n`;
       prompt += '\nBTC correlation rules: HIGH (pearson >= 0.70) means BTC is a major market factor and should be checked against the token direction; MEDIUM (0.40 <= pearson < 0.70) means BTC is one factor among several; LOW (pearson < 0.40) means BTC must not determine the token direction, but BTC regime, volatility, momentum and market stress remain context. Beta is statistical sensitivity, not a forecast and must never be converted directly into a trading signal.\n';
+      if (input.hourlyCvd) {
+        prompt += '\nCVD за последний закрытый час UTC (дельта накоплена с начала этого часа; BASE): '+JSON.stringify(input.hourlyCvd)+'\n';
+        prompt += 'Сопоставляй CVD spot и linear только для одной биржи, одного актива и одинаковых границ часа, по status=COMPLETE. CVD>0 показывает преобладание taker buys, CVD<0 — taker sells, не открытие/закрытие лонгов или шортов. deltaRatio нормирует давление на объём; не сравнивай абсолютные величины разных рынков. Сверь цену за тот же час, объём, RSI/EMA, уровни и ликвидность: согласованность spot/linear — подтверждающий признак; расхождение или цена против CVD — повод проверить поглощение/сквиз, не доказательство. OI, Funding, L/S учитывай как отдельный контекст, не утверждай синхронность OI и CVD без подтверждения общих временных границ. Краткосрочный Order Flow не заменяет час. reference Binance — только отдельный межбиржевой ориентир, не Bybit; не смешивай рынки из разных бирж. null/UNAVAILABLE — отсутствие данных, не нулевой CVD. Не делай вердикт по одному индикатору; при противоречии используй существующие trendStructure/sentimentRisks/dataLimitations, не добавляй поля ответа.\n';
+      }
       if(input.orderFlowContext){
         prompt += '\nНаблюдаемые признаки публичного потока Bybit linear, отдельные от spot. Это аналитическая эвристика, а не доказанная причина или торговый сигнал. Данные могут быть неполными: '+JSON.stringify(input.orderFlowContext)+'\n';
       }
@@ -445,7 +449,7 @@ ${newsBlock}
           '. null означает, что свежий отчёт недоступен. Учитывай только как напоминание о дисциплине.\n';
       }
       if (input.cex_analysis?.route === 'CEX_ONLY') {
-        prompt += '\nThis is a Bybit-only analysis. Do not mention DEX or on-chain data. Do not claim RSI, levels, patterns, order-book imbalance, volume, funding, or recent-trade pressure unless the corresponding supplied value is present and non-null. If CEX completeness is low, prefer WAIT and explicitly state insufficient data.\n';
+        prompt += '\nThis is a Bybit-primary analysis. Only the explicitly labeled Binance CVD reference, if present, is external CEX context; never attribute it to Bybit. Do not mention DEX or on-chain data. Do not claim RSI, levels, patterns, order-book imbalance, volume, funding, or recent-trade pressure unless the corresponding supplied value is present and non-null. If CEX completeness is low, prefer WAIT and explicitly state insufficient data.\n';
       }
     }
 
@@ -467,7 +471,7 @@ ${newsBlock}
         ...(signal ? {signal} : {}),
         ...(strict ? {maxAttempts:2} : {}),
         messages: [{ role: 'user', content: prompt }],
-        max_tokens: strict ? 4096 : 50000,
+        max_tokens: strict ? 4096 : 8192,
         temperature: 0.4,
         response_format: { type: 'json_object' },
       }, onStatusUpdate);

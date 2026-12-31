@@ -1,6 +1,7 @@
 import { AuthService } from '../services/authService.mjs';
 import { BybitService, getLiquidityLine } from '../services/bybitService.mjs';
 import {orderFlowStore,compactFlowContext} from '../services/orderFlowStore.mjs';
+import {getHourlyCvd,lastClosedHour} from '../services/hourlyCvdService.mjs';
 import { AIService } from '../services/aiService.mjs';
 import { TelegramScraperService } from '../services/telegramScraperService.mjs';
 import { InlineKeyboard, InputFile } from 'grammy';
@@ -825,6 +826,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       });
     const symbol = resolvedTicker.toUpperCase().endsWith('USDT') ? resolvedTicker.toUpperCase() : `${resolvedTicker.toUpperCase()}USDT`;
     const baseTicker = baseCoinFromSpotSymbol(symbol) || resolvedTicker;
+    const cvdWindow = lastClosedHour();
     signal?.throwIfAborted();
     // All three spot ticker fields come from one snapshot in the background path.
     const newsTicker = background ? bybit.getTicker(symbol, 'spot').catch(() => null) : null;
@@ -858,7 +860,7 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
       technical(baseTicker, '4h', 200, {closedOnly:background}).catch(() => ({ error: 'Не удалось рассчитать ТА' })),
       liquidity(baseTicker).catch(() => null),
       correlation(baseTicker, '1h', 100).catch(() => null),
-      bybit.getRecentTrades(symbol, 'spot', 100).catch(() => []),
+      bybit.getRecentTrades(symbol, 'spot', 60).catch(() => []),
       bybit.getFundingRateHistory(symbol, 20).catch(() => []),
       background ? newsAnalysis.spotInstrument : bybit.getInstrumentInfo(symbol, 'spot').catch(() => null),
       bybit.getInstrumentInfo(symbol, 'linear').catch(() => null),
@@ -908,8 +910,11 @@ export async function runUserSignalAnalysis(ctx, ticker, description, direction 
     
     const orderFlowContext=background ? await Promise.resolve().then(()=>newsAnalysis.getFlowContext?.(symbol)??null).catch(()=>null) : analysisRoute==='CEX_ONLY'&&linearInstrument
       ? await orderFlowStore.read(symbol).then(s=>compactFlowContext(s,symbol)).catch(()=>null):null;
+    const hourlyCvd = await (newsAnalysis?.hourlyCvd ?? getHourlyCvd)({bybit,symbol,analysisRoute,spotInstrument,linearInstrument,spotTrades:recentTrades,window:cvdWindow,signal});
+    signal?.throwIfAborted();
     const aggregatedData = {
       ticker: resolvedTicker,
+      hourlyCvd,
       ...(orderFlowContext?{orderFlowContext}:{}),
       direction,
       description,
